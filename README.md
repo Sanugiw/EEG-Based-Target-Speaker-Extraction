@@ -151,41 +151,6 @@ Rather than extracting a fixed speaker throughout an interaction, the system aim
 * Scikit-learn
 * Git/GitHub
 
-## Project Structure
-
-```text
-project/
-│
-├── data/
-│   ├── raw/
-│   └── processed/
-│
-├── preprocessing/
-│   ├── eeg_preprocessing.py
-│   └── audio_preprocessing.py
-│
-├── models/
-│   ├── eeg_encoder.py
-│   ├── attention_decoder.py
-│   ├── switch_detector.py
-│   └── target_speaker_extractor.py
-│
-├── training/
-│   ├── train_aad.py
-│   └── train_tse.py
-│
-├── evaluation/
-│   ├── metrics.py
-│   └── evaluation.py
-│
-├── experiments/
-│
-├── results/
-│
-├── requirements.txt
-└── README.md
-```
-
 ## Status
 
 🚧 **Research and Development**
