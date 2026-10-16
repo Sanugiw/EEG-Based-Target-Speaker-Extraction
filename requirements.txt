@@ -1,0 +1,40 @@
+# Install (CUDA 12.1 build of PyTorch, the version every model here was trained with):
+#   pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu121
+
+# ---- core (all src/ folders)
+numpy
+scipy
+scikit-learn
+matplotlib
+torch==2.5.1+cu121
+torchaudio==2.5.1+cu121
+
+# ---- data preparation (src/saasdnet/prepare_data.py: StimList.xlsx, wav2vec 2.0 speech features)
+openpyxl
+transformers>=4.40,<4.47
+
+# ---- src/Encoder (REVE EEG foundation model, loaded with trust_remote_code)
+einops
+
+# ---- src/cbramod (CBraMod EEG foundation model): no extra packages; weights are fetched with
+#      huggingface_hub, which transformers installs
+
+# ---- src/neurocodec
+pandas
+soundfile
+descript-audio-codec
+pystoi
+# optional: fused CUDA selective scan; model.py falls back to a pure-PyTorch scan without it
+# mamba-ssm
+
+# ---- notebooks (src/sage/*.ipynb)
+ipykernel
+
+# ---- src/diffusion (DiffSpEx). Install WITHOUT deps, otherwise pip replaces the cu121 torch:
+#   pip install --no-deps speechbrain==1.1.1 HyperPyYAML==1.2.3 ruamel.yaml==0.18.17 ruamel.yaml.clib==0.2.15 sentencepiece==0.2.2
+pesq
+
+# ---- src/flowtse (FlowTSE). Install WITHOUT deps, otherwise pip replaces the cu121 torch:
+#   pip install --no-deps vocos==0.1.0 encodec==0.1.1
+#   (also uses speechbrain / pesq / pystoi from the sections above)
+onnxruntime    # DNSMOS (src/flowtse/dnsmos.py)

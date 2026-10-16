@@ -1,0 +1,29 @@
+# Local only: data, environment, caches, models and outputs (large, regenerated, or not ours to share)
+.venv/
+dataset/
+cache/
+checkpoints/
+results/
+Docs/
+
+# Papers (third-party PDFs) and generated / binary files anywhere in the tree
+*.pdf
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.npy
+*.npz
+*.wav
+*.flac
+*.mat
+*.pkl
+*.log
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
