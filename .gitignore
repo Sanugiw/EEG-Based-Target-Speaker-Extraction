@@ -1,10 +1,8 @@
 # Local only: data, environment, caches, models and outputs (large, regenerated, or not ours to share)
 .venv/
-dataset/
 cache/
 checkpoints/
 results/
-Docs/
 
 # Papers (third-party PDFs) and generated / binary files anywhere in the tree
 *.pdf
