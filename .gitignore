@@ -3,6 +3,7 @@
 cache/
 checkpoints/
 results/
+CLAUDE.md
 
 # Papers (third-party PDFs) and generated / binary files anywhere in the tree
 *.pdf
