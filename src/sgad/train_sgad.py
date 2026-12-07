@@ -11,6 +11,9 @@ SGAD (paper Secs. 2-3) on the left/right AASD dataset.
 
 Comparison on the same frozen evidence (same encoder, so it costs no extra stage-1 training):
   * fixed baselines WD / PBD (K) / EBD (alpha), K and alpha chosen on validation;
+  * --variants hsmm: the HSMM decision layer that replaces SGAD (sgad_hsmm.py; no training: dwell prior from the
+    training labels, evidence model and tau from validation), causal and with 1 s / 2 s lag, plus a plain HMM;
+    reported as "test_hsmm" (causal HSMM) next to the paper's SGAD;
   * --variants improved: SGAD with evidence-aware CSD, scaled delta, confidence term in the gate and a
     positive-weighted L_state (see sgad_model.py), its W also chosen on validation;
   * --crossfit K (> 1): the improved SGAD is trained on OUT-OF-FOLD training margins - the training streams are
@@ -47,6 +50,7 @@ import torch.nn.functional as F
 import sgad_config as cfg
 from sgad_data import EEGStore, WindowIndex, assign_splits, build_streams, load_cache, n_folds
 from sgad_encoders import MatchModel
+from sgad_hsmm import run_layers
 from sgad_metrics import evaluate
 from sgad_model import SGAD, decide_ebd, decide_pbd, decide_wd, sgad_loss, state_labels
 
@@ -370,18 +374,29 @@ def run_fold(args, fold, streams_all, speech, device, log):
             )
             for name, b in out["baselines"].items()
         )
+    if "hsmm" in args.variants:
+        layers = run_layers(parts["train"], ev["val"], {k: ev[k] for k, _ in tests}, args.step / cfg.FS,
+                            cfg.SWITCH_TOL_SEC)
+        out["decision_layers"] = layers
+        for key, _ in tests:
+            out[f"{key}_hsmm"] = layers["HSMM"][key]
+        rows.extend((name, r["val"]["acc"], {k: r[k] for k, _ in tests}, f"tau={r['params']['tau']}")
+                    for name, r in layers.items())
     for key, name in tests:
-        log(f"  {name} comparison (same frozen evidence)   val acc | test acc | Sw-F1 | SDL (s)")
+        log(f"  {name} comparison (same frozen evidence)   val acc | test acc | Sw-F1 | FS/trial | SDL (s)")
         for label, v, res, p in rows:
             r = res[key]
-            log(f"    {label:16s} {p:11s} {100 * v:6.2f}% | {100 * r['acc']:6.2f}% | {r['sw_f1']:.3f} | {r['sdl']:.2f}")
+            fs = r.get("fs_per_trial", float("nan"))
+            log(f"    {label:16s} {p:11s} {100 * v:6.2f}% | {100 * r['acc']:6.2f}% | {r['sw_f1']:.3f} | "
+                f"{fs:8.1f} | {r['sdl']:.2f}")
     return out
 
 
 def summarise(folds, key, title, log, wkey="SGAD_W"):
     accs = np.array([f[key]["acc"] for f in folds]) * 100
-    log(f"\n======== {title}: SGAD accuracy over {len(folds)} fold(s) ========")
-    log("  per fold: " + "  ".join(f"fold {f['fold']} {a:.2f}% (W={f[wkey]})" for f, a in zip(folds, accs)))
+    log(f"\n======== {title}: accuracy over {len(folds)} fold(s) ========")
+    log("  per fold: " + "  ".join(f"fold {f['fold']} {a:.2f}%" + (f" (W={f[wkey]})" if wkey else "")
+                                   for f, a in zip(folds, accs)))
     log(f"  mean +- std: {accs.mean():.2f} +- {accs.std():.2f} %")
     subj = {}
     for f in folds:
@@ -422,8 +437,8 @@ def main():
     ap.add_argument("--match_scale", type=float, default=1.0,
                     help="multiplier on the correlations inside L_match (paper: raw correlations = 1)")
     ap.add_argument("--state_r", type=float, default=cfg.STATE_R_SEC)
-    ap.add_argument("--variants", nargs="+", choices=["paper", "improved", "baselines"],
-                    default=["paper", "improved", "baselines"],
+    ap.add_argument("--variants", nargs="+", choices=["paper", "improved", "baselines", "hsmm"],
+                    default=["paper", "improved", "baselines", "hsmm"],
                     help="decision layers trained / evaluated on the same frozen evidence (paper SGAD always runs)")
     ap.add_argument("--crossfit", type=int, default=0,
                     help="K > 1: train the improved SGAD on out-of-fold training margins (K extra encoders)")
@@ -469,6 +484,10 @@ def main():
         summary = {"test": summarise(done, "test", title, log)}
         if args.protocol == "si":
             summary["test_losao"] = summarise(done, "test_losao", "LOSAO", log)
+        if all("test_hsmm" in d for d in done):
+            summary["test_hsmm"] = summarise(done, "test_hsmm", f"{title} (HSMM)", log, None)
+            if args.protocol == "si":
+                summary["test_losao_hsmm"] = summarise(done, "test_losao_hsmm", "LOSAO (HSMM)", log, None)
         if all("test_improved" in d for d in done):
             summary["test_improved"] = summarise(
                 done,

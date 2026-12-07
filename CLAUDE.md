@@ -102,7 +102,8 @@ $PY check_dataset.py S1 && $PY prepare_data.py && $PY pretrain_eeg.py && $PY tra
 .venv/bin/python src/saasdnet/summarize_table1.py
 
 # SGAD (from the root)
-.venv/bin/python src/sgad/evaluate_sgad.py             # accuracy from saved checkpoints, ~15 s
+.venv/bin/python src/sgad/evaluate_sgad.py             # decision layers (HSMM default, SGAD, baselines) from saved checkpoints, ~3 min
+.venv/bin/python src/sgad/export_decisions.py          # per-window P(right) + decision for every trial (LOAO) -> cache/sgad/
 .venv/bin/python src/sgad/train_sgad.py --protocol loto|loao [--folds 0] [--eeg_on_cpu]
 
 # REVE / CBraMod / baseline Transformer (from the root)
