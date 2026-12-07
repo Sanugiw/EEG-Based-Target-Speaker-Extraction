@@ -6,6 +6,10 @@ AASD metrics (paper Sec. 3.3), aggregated over all test streams.
            label differs from the previous window's) is matched by the FIRST predicted switch within
            [t_gt, t_gt + tol] (tol = 5.0 s); each predicted switch can be matched once (not specified in the paper).
   SDL    : mean delay (s) between matched predicted and ground-truth switches.
+  FS/trial : false switches per trial = predicted switches matched to no ground-truth switch, per stream. For
+           extraction every false switch is an audible jump to the other talker, which accuracy hides.
+  ECE    : (probabilistic decision layers) expected calibration error of P(predicted side), 10 equal-width bins
+           of confidence; NLL = mean negative log-likelihood of the true side.
 """
 
 import numpy as np
@@ -32,6 +36,7 @@ def match_switches(y_true, y_pred, times, tol):
 def evaluate(streams_pred, tol):
     """streams_pred: list of (y_true, y_pred, times[, subj]) per stream -> dict of metrics."""
     correct = total = n_match = n_pred = n_gt = 0
+    n_streams = len(streams_pred)
     delays, per_subj = [], {}
     for item in streams_pred:
         yt, yp, tm = item[:3]
@@ -48,5 +53,17 @@ def evaluate(streams_pred, tol):
     return {"acc": correct / max(total, 1),
             "sw_f1": 2 * n_match / max(n_pred + n_gt, 1),
             "sdl": float(np.mean(delays)) if delays else float("nan"),
-            "n_match": n_match, "n_pred": n_pred, "n_gt": n_gt, "n_windows": total,
+            "fs_per_trial": (n_pred - n_match) / max(n_streams, 1), "sw_per_trial": n_pred / max(n_streams, 1),
+            "n_match": n_match, "n_pred": n_pred, "n_gt": n_gt, "n_windows": total, "n_streams": n_streams,
             "per_subject_acc": {k: v[0] / v[1] for k, v in sorted(per_subj.items())}}
+
+
+def calibration(ys, probs, n_bins=10):
+    """ys, probs: lists of per-stream arrays (true side 0/1, P(right)) -> dict(ece, nll)."""
+    y = np.concatenate(ys).astype(float)
+    p = np.clip(np.concatenate(probs).astype(float), 1e-6, 1 - 1e-6)
+    conf = np.maximum(p, 1 - p)
+    hit = ((p > 0.5) == (y > 0.5)).astype(float)
+    b = np.minimum(((conf - 0.5) * 2 * n_bins).astype(int), n_bins - 1)
+    ece = sum(abs(hit[b == k].mean() - conf[b == k].mean()) * (b == k).mean() for k in range(n_bins) if (b == k).any())
+    return {"ece": float(ece), "nll": float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))}
