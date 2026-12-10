@@ -17,6 +17,7 @@ Two task families:
 | Attention decoding (left/right, switch detection) | `transfomer_model`, `Encoder` (REVE), `cbramod`, `lateral_gat`, `saasdnet`, `sgad`, `sage` | EEG (+ speech features) → attended ear |
 | Target speaker extraction (TSE) | `diffusion` (DiffSpEx), `flowtse` (FlowTSE) | mixture + clean enrollment → target talker; `flowtse` targets the truly attended talker (179/184 markers), `diffusion` an artificial L/R schedule |
 | EEG-guided extraction | `neurocodec` | mixture + EEG → attended talker (DAC codec latents) |
+| EEG-guided TSE with switching inside the TSE block | `switch_tse` | mixture + EEG → attended talker: stay/switch filter (hazard + matching evidence from its own adapted copy of NODE_V2, `eeg.py`; `src/NODE_V2` untouched) → talker memory → flow matching on DAC latents with confidence-gated guidance |
 
 `transfomer_model` is the real (misspelled) package name; other folders import it, so do not rename it.
 
@@ -59,7 +60,7 @@ Two task families:
 
 **Flat folders** — modules import each other by bare name (`import config as C`, `import saasd_config as cfg`).
 Paths in each config are absolute from the project root.
-- `diffusion`, `flowtse`, `neurocodec`: `cd src/<name>` first, `PY=../../.venv/bin/python`.
+- `diffusion`, `flowtse`, `neurocodec`, `switch_tse`: `cd src/<name>` first, `PY=../../.venv/bin/python`.
 - `saasdnet`, `sgad`: run from the project root via the script path (`.venv/bin/python src/sgad/train_sgad.py`).
 
 **Package style** — run from the project root with `PYTHONPATH=src`; imports are `Encoder.x`, `cbramod.x`,
@@ -80,7 +81,7 @@ SGAD read**; if `S*_bands.npy` is missing, regenerate it before training either.
 
 ## Commands
 
-Folders with a README (`diffusion`, `flowtse`, `neurocodec`, `cbramod`, `lateral_gat`, `sgad`) document their full command
+Folders with a README (`diffusion`, `flowtse`, `neurocodec`, `switch_tse`, `cbramod`, `lateral_gat`, `sgad`) document their full command
 set there; `diffusion` and `flowtse` also have `METHOD.md` (paper → code) and `EVALUATION.md` (protocol,
 metrics, figures). Key entry points:
 
@@ -153,4 +154,4 @@ and `EVALUATION.md`. Prefer few modules, one per pipeline stage, over many small
 Numbers are only comparable within the same split scheme: `transfomer_model` splits trials 80/10/10 per subject;
 `saasdnet` splits by stimulus 8:1:1 (identical for every subject); `sgad` uses `loto` (a third of each
 subject's trials), `loao` (20 of 60 stimuli) or `si`; `Encoder`/`cbramod`/`lateral_gat` use leave-one-subject-out
-with validation trials from the training subjects only; `neurocodec` splits by StimList TrialID (8 val / 8 test).
+with validation trials from the training subjects only; `neurocodec` and `switch_tse` split by StimList TrialID (8 val / 8 test).

@@ -51,39 +51,41 @@ frame(3.6, 5.0, 18.3, 9.05, "Switching module", BLUE_E, lw=1.3)
 
 # ---- inputs from the rest of the system (left)
 box(0.15, 5.7, 2.85, 7.7, "EEG encoder (1)", ["NODE_V2", "e(t): 64-d, 64 Hz", "hazard h(t)"])
-box(0.15, 3.0, 2.85, 4.3, "Fusion module (3)", ["fused features F(t)"])
-box(0.15, 1.2, 2.85, 2.5, "Audio encoder (2)", ["mixture encoding M(t)"])
+box(0.15, 3.0, 2.85, 4.3, "Fusion module (3)", ["F(t): not used"])
+box(0.15, 1.2, 2.85, 2.5, "Audio encoder (2)", ["DAC encoder:", "mixture latents"])
 
 # ---- switching module (top row)
 box(3.9, 5.7, 6.8, 7.9, "Matching margin", ["NODE_V2 matcher:", "e(t) vs ŝ and x − ŝ,", "last 2 s, gives m(t)"])
 box(7.5, 5.7, 10.5, 7.9, "Stay/switch filter", ["semi-Markov: dwell age,", "hazard h(t), margin m(t)", "gives π(t)"], "blue")
-box(11.2, 5.7, 14.3, 7.9, "Talker memory c(t)", ["stay: refresh from a(t)", "switch: replace with b(t)", "confidence (1 − 2π)₊"], "blue")
-box(15.0, 5.7, 18.0, 7.9, "Feedback encoder", ["speaker embeddings", "a(t) of output ŝ", "b(t) of remainder x − ŝ"])
+box(11.2, 5.7, 14.3, 7.9, "Talker memory", ["DAC latents of 3 s:", "stay: ŝ, switch: x − ŝ", "confidence (1 − 2π)₊"], "blue")
+box(15.0, 5.7, 18.0, 7.9, "Feedback encoder", ["DAC encoder:", "last 3 s of ŝ", "and of x − ŝ"])
 
 # ---- generator path (bottom row)
-box(7.9, 1.4, 12.4, 3.6, "Conditional generator", ["flow matching on codec latents", "conditions: M(t), F(t), c(t)", "null condition: mixture"])
-box(12.9, 1.4, 15.8, 3.6, "Confidence-gated", ["guidance", "w(t) = (1 − 2π)₊^γ"], "blue")
-box(16.3, 1.4, 17.9, 3.6, "Decoder", ["codec", "to audio"])
+box(5.3, 1.4, 9.4, 3.6, "Conditional generator", ["flow matching on DAC latents", "memory read by pooling", "null condition: mixture"])
+box(9.9, 1.4, 11.6, 3.6, "Decoder", ["DAC", "to audio"])
+box(12.1, 1.4, 15.2, 3.6, "Learned refiner", ["complex mask on the", "mixture STFT, from ŝ,", "x − ŝ and the memory"], "blue")
+box(15.7, 1.4, 18.3, 3.6, "Confidence gate", ["(1 − w) x + w ŝ", r"w = $(1 - 2\pi)_+^{\gamma}$"], "blue")
 box(19.0, 1.6, 21.45, 3.4, "Attended talker", ["ŝ(t), 16 kHz"], "dark")
 
 # ---- arrows: inputs
 arrow([(2.85, 7.2), (3.9, 7.2)], "e(t)", (3.1, 7.45))
 arrow([(2.85, 6.0), (3.35, 6.0), (3.35, 5.35), (9.0, 5.35), (9.0, 5.7)], "h(t)", (5.0, 5.55))
-arrow([(2.85, 3.65), (5.0, 3.65), (5.0, 3.05), (7.9, 3.05)], "F(t)", (6.4, 3.27))
-arrow([(2.85, 1.85), (7.9, 1.85)], "M(t)", (6.4, 2.07))
+arrow([(2.85, 1.85), (5.3, 1.85)], "latents", (4.05, 2.07))
 
 # ---- arrows: switching module
 arrow([(6.8, 6.8), (7.5, 6.8)], "m(t)", (7.15, 7.05))
 arrow([(10.5, 6.8), (11.2, 6.8)], "π(t)", (10.85, 7.05))
-arrow([(15.0, 6.8), (14.3, 6.8)], "a, b", (14.65, 7.05))
+arrow([(15.0, 6.8), (14.3, 6.8)], "z", (14.65, 7.05))
 arrow([(16.5, 7.9), (16.5, 8.35), (5.35, 8.35), (5.35, 7.9)], "ŝ and x − ŝ (Mel)", (10.9, 8.57))
 
-# ---- arrows: memory to generator, generator path
-arrow([(11.9, 5.7), (11.9, 3.6)], "c(t)", (12.02, 4.4), ha="left")
-arrow([(13.6, 5.7), (13.6, 3.6)], "w(t)", (13.72, 4.4), ha="left")
-arrow([(12.4, 2.5), (12.9, 2.5)])
-arrow([(15.8, 2.5), (16.3, 2.5)])
-arrow([(17.9, 2.5), (19.1, 2.5)])
+# ---- arrows: memory to generator and refiner, confidence to the gate, generator path
+arrow([(11.5, 5.7), (11.5, 4.6), (7.35, 4.6), (7.35, 3.6)], "memory", (9.4, 4.82))
+arrow([(12.6, 5.7), (12.6, 3.6)], "memory", (12.72, 4.4), ha="left")
+arrow([(14.0, 5.7), (14.0, 4.75), (17.0, 4.75), (17.0, 3.6)], "w(t)", (15.5, 4.52))
+arrow([(9.4, 2.5), (9.9, 2.5)])
+arrow([(11.6, 2.5), (12.1, 2.5)])
+arrow([(15.2, 2.5), (15.7, 2.5)])
+arrow([(18.3, 2.5), (19.1, 2.5)])
 
 # ---- feedback loop
 arrow([(20.2, 3.4), (20.2, 6.8), (18.0, 6.8)], "past output ŝ", (20.33, 5.1), ha="left")
@@ -91,7 +93,7 @@ ax.text(20.33, 4.7, "(causal feedback)", fontsize=8.6, color=QUIET, ha="left", v
 
 # ---- legend
 for i, (fc, ec, txt) in enumerate([(GREY_F, GREY_E, "existing or planned in the system"),
-                                   (BLUE_F, BLUE_E, "new switching parts"),
+                                   (BLUE_F, BLUE_E, "new parts"),
                                    (DARK_F, DARK_F, "output")]):
     x = 3.4 + i * 5.2
     ax.add_patch(FancyBboxPatch((x, 0.12), 0.45, 0.3, boxstyle="round,pad=0,rounding_size=0.06", fc=fc, ec=ec, lw=1.1))
@@ -101,4 +103,3 @@ import pathlib
 OUT = pathlib.Path(__file__).resolve().parents[3] / "results" / "switch_tse" / "report" / "diagram.png"
 OUT.parent.mkdir(parents=True, exist_ok=True)
 fig.savefig(OUT, bbox_inches="tight", facecolor="white")
-print("saved")

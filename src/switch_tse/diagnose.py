@@ -120,7 +120,7 @@ def loop_report(path):
     g = lambda k: np.array([x[k] for x in d["segments"]], float)
     mix, dur, right = g("mix_si_sdr"), g("dur"), g("hard_si_sdr") > g("hard_other")
     r = dict(generator=d.get("generator"), steps=d.get("steps"), pf_power=d.get("pf_power"), hard_right=right.mean())
-    for k in ("hard", "hard_pf"):
+    for k in [k for k in ("hard", "hard_pf", "hard_rf") if f"{k}_si_sdr" in d["segments"][0]]:
         a, b = np.mean(g(f"{k}_si_sdr")[right] - mix[right]), np.mean(g(f"{k}_si_sdr")[~right] - mix[~right])
         r[k] = dict(right=a, wrong=b, break_even=b / (b - a))
     r["w_when_right"], r["w_when_wrong"] = g("mean_w")[right].mean(), g("mean_w")[~right].mean()
@@ -128,7 +128,9 @@ def loop_report(path):
     for a, b in [(0, 4), (4, 8), (8, 12), (12, 20), (20, 61)]:
         m = (dur >= a) & (dur < b)
         r["by_duration"].append(dict(span=f"{a}-{b} s", n=int(m.sum()), oracle=np.mean(g("oracle_si_sdr")[m] - mix[m]),
-                                     oracle_pf=np.mean(g("oracle_pf_si_sdr")[m] - mix[m])))
+                                     oracle_pf=np.mean(g("oracle_pf_si_sdr")[m] - mix[m]),
+                                     **({"oracle_rf": np.mean(g("oracle_rf_si_sdr")[m] - mix[m])}
+                                        if "oracle_rf_si_sdr" in d["segments"][0] else {})))
     return r
 
 

@@ -21,45 +21,33 @@ mixture x ─► DAC enc ─► flow-matching generator ◄───────
 | `eeg.py` | this folder's adapted copy of the NODE_V2 parts it uses (encoder of the `conv`/`fs` run, speech tower, matcher) + EEG store and decision grid; loads NODE_V2's trained weights (reproduces its margins within 1e-4). `src/NODE_V2` is neither imported nor changed |
 | `evidence.py` | evidence of the copy before Stage 1 (comparison) and SGAD's (outside reference only) |
 | `diagnose.py` | why the closed loop stays at chance: evidence AUC per split, longer averaging, per subject, hazard, switch-aligned accumulation, closed-loop segment costs -> `diagnosis.md/.json` (CPU, ~1 min) |
+| `linmatch.py` | linear voice matcher head on the side-aware encoder (frozen): train, export evidence in sidemap.py's format -> `linmatch.md/.json` (no-go: test AUC 0.551) |
+| `refiner.py` | learned refiner replacing the fixed post-filter, conditioned on the pooled DAC memory: cache generator outputs, train with -SI-SDR, test -> `test_clean_refiner_dac.md/.json` |
+| `memgen.py` | version 2 generator: the talker memory is DAC latents of 3 s (no ECAPA), read by a learned pooling; fine-tuned -> `memgen_best.pt` |
 | `switch.py` | the switching module: filter, talker memory, guidance weight; fitted on val, tested with a perfect extractor |
 | `data.py` | stimuli, ECAPA memory embeddings, DAC latent statistics, training crops |
 | `model.py` | frozen DAC, the flow-matching generator, guided sampling |
 | `switching.py` | Stage 1: trains NODE_V2's speech tower / matcher / heads + the filter with the switching loss; exports evidence |
 | `train.py` | two stages: switching (until the val switching loss reaches its target), then the generator; resumable |
 | `report/` | `make_report.py` builds `Docs/TSE_switching_module.pdf` (design + results, filled from `results/switch_tse/v2/*.json`; run with `~/.venvs/docs/bin/python`), `diagram.py` the block diagram, `watch_report.sh` rebuilds the PDF when results change |
-| `run_v2.sh` | the v2 run end to end, queued until other GPU pipelines leave room |
+| `run_version2.sh` | version 2 end to end: memgen fine-tuning -> refiner -> closed loop with the refiner -> diagnosis -> report; `queue_gpu.sh` holds each GPU step until the GPU has room |
 | `evaluate.py` | `--mode clean`: generator with a correct memory; `--mode loop`: closed loop on whole test listens |
 
-## Second run (v2): what changed
+## Version 2 (final system)
 
-All v2 outputs go to `cache|checkpoints|results/switch_tse/v2/`; the first run's (v1) stay in the parent folders.
+Outputs go to `cache|checkpoints|results/switch_tse/v2/`. Changes from version 1 (the first run):
 
-| Change | Why (v1 analysis) |
+| Change | Why (version 1 analysis) |
 |---|---|
 | Loudness normalisation: both talkers to −28 dB active level, mixture re-made (`data.py`) | the left talker is louder in 49/60 files; it steered the memory and the evidence |
-| Neutral start: probe extraction of [0, 4) s, the memory starts as one of the two talkers at random | v1 started from the mixture's embedding and locked onto the louder left talker (73 % of segments) |
-| Two-stage training (`train.py`): Stage 1 trains NODE_V2's speech tower, matcher, e(t) / hazard heads + the filter with the switching loss until the val NLL reaches 0.60 (or plateaus); filter refitted on val; Stage 2 trains the generator | NODE_V2's evidence was the main limit (d′ = 0.18 per 2 s window) |
-| Generator 92.5 M parameters (12 × 640, v1: 41 M), 16 Euler steps (v1: 8), steps grid 8 / 16 / 32 in the clean test | +1.6 dB on the easiest targets vs a +6.8 dB DAC codec ceiling |
-| STOI and narrow-band PESQ next to SI-SDR | SI-SDR undervalues codec-based generation |
+| Neutral start: probe extraction of [0, 4) s, the memory starts as one of the two talkers at random | version 1 started from the mixture and locked onto the louder left talker |
+| Generator 94 M parameters (12 × 640), waveform loss through the frozen DAC decoder, 8 Euler steps (chosen on val) | version 1 stayed below the mixture even with the true memory |
+| DAC-only talker memory (`memgen.py`): DAC latents of 3 s read by a learned pooling; no ECAPA | one audio encoder-decoder pair |
+| Learned refiner (`refiner.py`): complex mask on the mixture STFT, conditioned on the pooled memory | DAC alone caps SI-SDR at ~+6.8 dB |
+| Stage 1 switching training (`switching.py`); the loop uses the evidence with the lower val NLL | Stage 1 overfitted, so the NODE_V2 copy as loaded is used |
 
 ```bash
-tmux new -d -s switchtse_v2 'bash run_v2.sh <pid> <pid> 2>&1 | tee -a ../../results/switch_tse/v2/run_v2.log'
-```
-
-### Refine step (after v2, `run_v3.sh`)
-
-The v2 analysis showed the output keeps the other talker 18 dB down (SIR) but has artifacts (SAR +1.2 dB): the
-generator re-synthesises the waveform, so its phase does not match the reference. Three fixes, run after v2:
-1. `train.py --stage refine`: fine-tune `best.pt` with the flow loss + a waveform loss (multi-resolution Mel L1 +
-   0.05 × −SI-SDR) on the one-step estimate x̂₁ = x_t + (1 − t) v, decoded by the frozen DAC decoder over a random 1 s
-   chunk (items with t ≥ 0.5) -> `refine_best.pt` (starts as a copy of `best.pt`).
-2. Euler steps chosen on the validation stimuli (8 / 16 / 32).
-3. Mask post-filter (`model.postfilter`): a mask from |output| and |mixture − output| applied to the mixture's STFT,
-   so the output keeps the mixture's own phase (power 1 or 2, chosen on validation). It refines the single output;
-   no second talker is extracted or gated. Every test reports outputs with and without it.
-
-```bash
-tmux new -d -s switchtse_v3 'bash run_v3.sh 2>&1 | tee -a ../../results/switch_tse/v2/run_v3.log'   # waits for v2
+tmux new -d -s switchtse_v2 'bash run_version2.sh'     # memgen -> refiner -> closed loop -> diagnosis -> report
 ```
 
 ## Commands (run from this folder)

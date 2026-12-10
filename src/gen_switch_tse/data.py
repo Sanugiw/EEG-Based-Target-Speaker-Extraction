@@ -1,283 +1,275 @@
-"""Data for gen_switch_tse.
+"""Data: loudness-normalised stimuli, voice photos (ECAPA), full-track DAC latents (voice memory banks), training crops.
 
-    python data.py        # cache/gen_switch_tse/{kmeans.npy, latent_stats.npz} (~3 MB, ~5 min on the GPU)
+    python data.py          # cache/gen_switch_tse/ndf/: latent_stats, ecapa, mel_stats (copied from switch_tse v2,
+                            # the warm-start generator was trained with them) + latents/<mix>.npy (~0.8 GB, GPU, ~2 min)
 
-Everything else is built on the fly (no large caches: the disk is nearly full).
+Loudness (as switch_tse v2): both talkers to the same active level, the mixture re-made as their sum.
 
-SPLIT / LABELS   cache/Encoder_NODE/listens.json (the split NODE_V2, switch_tse and flowtse use: StimList TrialID
-                 val 3, 11, ..., 59; test 7, 15, ..., 61). Segments [start, end, side] at 128 Hz, side 0 = left
-                 talker (audio channel 0), 1 = right; the lead-in before the first marker is unlabelled (-1).
-EEG              cache/Encoder_NODE/eeg_S<n>.npy (60, 62, 7680): 0.5-32 Hz, z-scored, Euclidean-aligned, i.e. the
-                 input NODE_V2 was trained on.
-AUDIO            dataset/audio/mixed_NNN.wav (dichotic: the two talkers are clean references). Model input = the mono
-                 sum left + right (spec: monaural mixture). Kept in memory as float16 (~0.2 GB).
+CACHE (cache/gen_switch_tse/ndf)
+    latent_stats.npz      mean / std per DAC latent channel (switch_tse v2)
+    ecapa.npz             "<mix_file>" -> (2, n_win, 192) photos of the left / right talker, 3 s windows every 0.5 s
+    mel_stats.npz         28-band log-Mel statistics of NODE_V2's speech input (brain side, switch_tse v2)
+    latents/<mix>.npy     (2, T, 1024) float16: standardised DAC latents of the left / right talker over the whole track
 
-Datasets
-    RemixDataset   Stages 0-1 (no EEG): talker A from one channel of a train stimulus, interferer B from the OTHER
-                   channel of another train stimulus (the other voice), random 320-aligned offsets, 0 +- 2.5 dB.
-                   Stage 1 adds the generator target and a simulated gate: with p COND_SWITCH_P the target switches
-                   from A to B at a random frame and the gate ramps from A's candidate to B's (width 0.1-1 s).
-                   C.EXTRA_SPEECH_GLOB adds an external corpus (single-talker files) as further talkers.
-    ListenDataset  Stages 2-3: one listen (subject x EEG trial), a CROP_S crop that is fully labelled, EEG with
-                   EEG_WARMUP_S + ALIGN_D_S before and ALIGN_D_S after, the mono mixture, both clean talkers, the
-                   attended-talker waveform, labels at 50 Hz, and a random 4 s generator sub-window.
+Training crops (Crops): 4 s of a two-talker mixture. With P_REMIX the man of one training stimulus is mixed with
+the woman of another (the stimuli are clean separate tracks), else the real stimulus. The two talkers go to lanes A
+and B in random order (so the model cannot learn "A = the man"). Each lane's voice memory = a photo of that talker
+from a 3 s window that does not overlap the crop + a bank of 2-8 s of its latents that does not overlap the crop,
+both spoiled a little (leak of the other voice, noise, bank swaps, dropped bank), as a self-made memory would be.
+With P_DROP neither lane gets a memory and both targets are the mixture.
 """
-import glob
-import json
-import re
+import shutil
 
 import numpy as np
+import pandas as pd
 import soundfile as sf
 import torch
+from scipy import signal
 from scipy.signal import resample_poly
 from torch.utils.data import Dataset
 
 import config as C
 
-AUD_PER_EEG = C.SR // C.EEG_FS                          # 125 audio samples per EEG sample
+
+# ================================================================ stimuli
+def stimuli():
+    """[(mix_file, trial_id, split, male_channel)] for every StimList row."""
+    df = pd.read_excel(C.STIMLIST)
+    df.columns = [str(c).strip() for c in df.columns]
+    out = []
+    for _, r in df.iterrows():
+        tid = int(r["TrialID"])
+        split = "test" if tid in C.TEST_TRIALS else ("val" if tid in C.VAL_TRIALS else "train")
+        male = 0 if str(r["EarCondition"]).strip().lower().startswith("left male") else 1
+        out.append((str(r["MixFile"]).strip(), tid, split, male))
+    return out
 
 
-def _eeg_grid():
-    """Smallest EEG step whose audio offset is a multiple of HOP: 64 EEG samples = 8000 audio = 25 frames."""
-    k = 1
-    while (k * AUD_PER_EEG) % C.HOP:
-        k += 1
-    return k
-
-
-EEG_GRID = _eeg_grid()
-
-
-# ================================================================ listens / audio
-def load_listens():
-    with open(C.NODE_CACHE / "listens.json") as f:
-        listens = json.load(f)
-    for l in listens:
-        want = "test" if l["trial_id"] in C.TEST_TRIALS else ("val" if l["trial_id"] in C.VAL_TRIALS else "train")
-        assert l["split"] == want, (l["subject"], l["trial"], l["split"], want)
-        lab = np.full(C.TRIAL_SAMPLES, -1, np.int8)
-        for s, e, side in l["segments"]:
-            lab[s:e] = side
-        l["labels"] = lab
-    return listens
-
-
-def read_wav(path, stereo=True):
+def load_stereo(mix_file):
+    """(2, N) float32 at 16 kHz: row 0 = left talker, row 1 = right talker."""
+    path = (C.AUDIO_DIR / mix_file.replace("mix_", "mixed_")).with_suffix(".wav")
     x, fs = sf.read(str(path), always_2d=True, dtype="float32")
     if fs != C.SR:
-        from math import gcd
-        g = gcd(int(fs), C.SR)
-        x = resample_poly(x, C.SR // g, int(fs) // g, axis=0).astype(np.float32)
-    if stereo and x.shape[1] != 2:
-        raise ValueError(f"{path}: expected dichotic stereo")
-    return x.T if stereo else x.mean(1, keepdims=True).T
+        x = resample_poly(x, C.SR, fs, axis=0).astype(np.float32)
+    return np.ascontiguousarray(x.T)
 
 
-def audio_path(mix_file):
-    n = int(re.search(r"(\d+)", mix_file).group(1))
-    return C.AUDIO_DIR / f"mixed_{n:03d}.wav"
+def active_db(x):
+    n = int(0.02 * C.SR)
+    e = (x[:len(x) // n * n].reshape(-1, n).astype(np.float64) ** 2).mean(1)
+    db = 10 * np.log10(e + 1e-12)
+    return float(10 * np.log10(e[db > db.max() - C.ACTIVE_RANGE_DB].mean() + 1e-12))
+
+
+def normalize_stereo(x):
+    if not C.NORMALIZE:
+        return x
+    g = np.array([10 ** ((C.TARGET_DB - active_db(x[c])) / 20) for c in range(2)], np.float32)
+    return x * g[:, None]
+
+
+def load_norm(mix_file):
+    return normalize_stereo(load_stereo(mix_file))
 
 
 class Audio:
-    """Stimuli in memory: mix_file -> (2, N) float16 (row 0 = left talker, row 1 = right talker)."""
+    """Stimuli in memory (16 kHz, float32), loudness-normalised."""
 
-    def __init__(self, mix_files):
-        self.wav = {}
-        for m in sorted(set(mix_files)):
-            x = read_wav(audio_path(m))[:, :C.TRIAL_WAV]
-            self.wav[m] = np.pad(x, ((0, 0), (0, C.TRIAL_WAV - x.shape[1]))).astype(np.float16)
+    def __init__(self, splits=("train", "val", "test")):
+        self.items = [s for s in stimuli() if s[2] in splits]
+        self.wav = {m: load_norm(m) for m, _, _, _ in self.items}
+        self.male = {m: male for m, _, _, male in self.items}
 
-    def get(self, mix_file, start, n):
-        return self.wav[mix_file][:, start:start + n].astype(np.float32)
-
-
-def split_stimuli(listens, split):
-    return sorted({l["mix_file"] for l in listens if l["split"] == split})
+    def split(self, name):
+        return [m for m, _, s, _ in self.items if s == name]
 
 
-def rms(x):
-    return float(np.sqrt(np.mean(x ** 2) + 1e-8))
+# ================================================================ voice photos
+def ecapa_model(device):
+    from speechbrain.inference.speaker import EncoderClassifier
+    return EncoderClassifier.from_hparams(source=C.ECAPA_SOURCE, savedir=str(C.CKPT_DIR / "ecapa"),
+                                          run_opts={"device": device})
 
 
-# ================================================================ Stages 0-1: remixed talkers
-class RemixDataset(Dataset):
-    def __init__(self, audio, crop_s, length, seed=C.SEED, with_target=False, extra=None, fixed=False):
-        self.audio, self.n, self.length, self.with_target = audio, int(crop_s * C.SR) // C.HOP * C.HOP, length, with_target
-        self.stims = sorted(audio.wav)
-        self.extra = extra or []                        # list of (N,) float16 arrays (single talkers)
-        self.seed, self.fixed = seed, fixed
-        self.rng = np.random.default_rng(seed)
-
-    def __len__(self):
-        return self.length
-
-    def _talker(self, rng, stim=None, ch=None):
-        if self.extra and stim is None and rng.random() < 0.5:
-            x = self.extra[rng.integers(len(self.extra))]
-            o = int(rng.integers(0, max(1, len(x) - self.n)))
-            return np.pad(x[o:o + self.n].astype(np.float32), (0, max(0, self.n - len(x[o:o + self.n])))), None, None
-        stim = stim if stim is not None else self.stims[rng.integers(len(self.stims))]
-        ch = ch if ch is not None else int(rng.integers(2))
-        o = int(rng.integers(0, (C.TRIAL_WAV - self.n) // C.HOP)) * C.HOP
-        return self.audio.wav[stim][ch, o:o + self.n].astype(np.float32), stim, ch
-
-    def __getitem__(self, i):
-        rng = np.random.default_rng((self.seed, i)) if self.fixed else self.rng
-        a, sa, ca = self._talker(rng)
-        others = [s for s in self.stims if s != sa]
-        b, _, _ = self._talker(rng, others[rng.integers(len(others))], 1 - ca if ca is not None else None)
-        a, b = a / rms(a), b / rms(b) * 10 ** (rng.uniform(-C.GAIN_DB, C.GAIN_DB) / 20)
-        level = 10 ** (rng.uniform(-30, -20) / 20) / rms(a + b)
-        a, b = a * level, b * level
-        out = dict(mix=a + b, a=a, b=b)
-        if self.with_target:
-            T = self.n // C.HOP
-            noise = np.abs(rng.normal(0, C.COND_GATE_NOISE))
-            g = np.full(T, 1 - min(noise, 0.45), np.float32)     # weight on A's candidate
-            tgt = a.copy()
-            if rng.random() < C.COND_SWITCH_P:
-                k = int(rng.integers(T // 5, 4 * T // 5))
-                width = rng.uniform(0.1, 1.0) * C.FS
-                ramp = 1 / (1 + np.exp((np.arange(T) - k) / (width / 8)))
-                g = (g * ramp + (1 - g) * (1 - ramp)).astype(np.float32)
-                tgt[k * C.HOP:] = b[k * C.HOP:]
-            out.update(tgt=tgt, g=g)
-        return {k: torch.from_numpy(np.ascontiguousarray(v, dtype=np.float32)) for k, v in out.items()}
-
-
-def load_extra():
-    if not C.EXTRA_SPEECH_GLOB:
-        return []
-    files = sorted(glob.glob(C.EXTRA_SPEECH_GLOB, recursive=True))
-    print(f"[data] {len(files)} extra speech files")
-    return [read_wav(f, stereo=False)[0].astype(np.float16) for f in files]
-
-
-# ================================================================ Stages 2-3: EEG listens
-class ListenDataset(Dataset):
-    """Random fully-labelled crops of the given listens (fixed=True: one deterministic crop per index)."""
-
-    def __init__(self, listens, audio, crop_s, length, seed=C.SEED, train=True, fixed=False):
-        self.audio, self.length, self.train, self.seed, self.fixed = audio, length, train, seed, fixed
-        self.n_eeg = int(round(crop_s * C.EEG_FS)) // EEG_GRID * EEG_GRID
-        self.pre = int(C.EEG_WARMUP_S * C.EEG_FS) + int(round(C.ALIGN_D_S * C.EEG_FS))
-        self.post = int(round(C.ALIGN_D_S * C.EEG_FS))
-        self.eeg = {}
-        self.items = []                                 # (listen, [valid crop starts in EEG samples])
-        for l in listens:
-            lab = l["labels"]
-            starts = np.arange(0, C.TRIAL_SAMPLES - self.n_eeg - self.post + 1, EEG_GRID)
-            starts = starts[starts >= self.pre]
-            ok = [o for o in starts if (lab[o:o + self.n_eeg] >= 0).all()]
-            if ok:
-                self.items.append((l, ok))
-                if l["subject"] not in self.eeg:
-                    self.eeg[l["subject"]] = np.load(C.NODE_CACHE / f"eeg_{l['subject']}.npy", mmap_mode="r")
-        self.rng = np.random.default_rng(seed)
-        self.mirror = None
-        if train:
-            from gate import node_modules
-            self.mirror = node_modules()[0].MIRROR_PERM
-
-    def __len__(self):
-        return self.length
-
-    def __getitem__(self, i):
-        rng = np.random.default_rng((self.seed, i)) if self.fixed else self.rng
-        l, ok = self.items[rng.integers(len(self.items))]
-        o = int(ok[rng.integers(len(ok))])
-        eeg = self.eeg[l["subject"]][l["trial"], :, o - self.pre:o + self.n_eeg + self.post].astype(np.float32)
-        if self.train:                                  # side-blind augmentation (as NODE_V2): candidates have no side
-            if rng.random() < 0.5:
-                eeg = eeg[self.mirror]
-            eeg[rng.random(C.N_CH) < 0.1] = 0.0
-            eeg = eeg + 0.05 * rng.standard_normal(eeg.shape).astype(np.float32)
-        a0, n = o * AUD_PER_EEG, self.n_eeg * AUD_PER_EEG
-        lr = self.audio.get(l["mix_file"], a0, n)       # (2, n) left / right talker
-        T = n // C.HOP
-        centres = (a0 + C.HOP * np.arange(T) + C.HOP // 2) // AUD_PER_EEG
-        lab50 = l["labels"][centres].astype(np.int64)
-        side = np.repeat(l["labels"][o:o + self.n_eeg], AUD_PER_EEG)
-        tgt = np.where(side == 1, lr[1], lr[0])
-        W = int(C.GEN_WIN_S * C.FS)
-        w0 = int(rng.integers(0, T - W + 1))
-        out = dict(eeg=eeg, mix=lr[0] + lr[1], left=lr[0], right=lr[1], tgt=tgt, lab=lab50)
-        out = {k: torch.from_numpy(np.ascontiguousarray(v)) for k, v in out.items()}
-        out.update(subj=torch.tensor(int(l["subject"][1:]) - 1), w0=torch.tensor(w0))
-        return out
-
-
-# ================================================================ cache: k-means tokenizer + latent stats
 @torch.no_grad()
-def kmeans_gpu(x, k, iters=100, seed=C.SEED, chunk=50_000):
-    """k-means++ init + Lloyd iterations on the GPU. x (N, D) tensor -> centroids (k, D), mean squared distance."""
-    g = torch.Generator(device=x.device).manual_seed(seed)
-    n = x.shape[0]
-    x2 = (x * x).sum(1)
+def embed(model, wav):
+    """(B, N) 16 kHz -> (B, 192) L2-normalised ECAPA embeddings."""
+    e = model.encode_batch(wav).squeeze(1)
+    return torch.nn.functional.normalize(e, dim=-1)
 
-    def dist(c):                                                 # (N,) min squared distance, (N,) argmin
-        best_d, best_i = [], []
-        for s in range(0, n, chunk):
-            d = x2[s:s + chunk, None] - 2 * x[s:s + chunk] @ c.T + (c * c).sum(1)[None]
-            v, i = d.min(1)
-            best_d.append(v.clamp_min(0)); best_i.append(i)
-        return torch.cat(best_d), torch.cat(best_i)
 
-    cent = x[torch.randint(n, (1,), generator=g, device=x.device)]
-    dmin = dist(cent)[0]
-    for _ in range(k - 1):                                       # k-means++
-        nxt = x[torch.multinomial(dmin / dmin.sum(), 1, generator=g)]
-        cent = torch.cat([cent, nxt])
-        d = (x2 - 2 * x @ nxt[0] + (nxt * nxt).sum())
-        dmin = torch.minimum(dmin, d.clamp_min(0))
-    for it in range(iters):
-        d, a = dist(cent)
-        sums = torch.zeros_like(cent).index_add_(0, a, x)
-        cnt = torch.bincount(a, minlength=k).float()
-        empty = cnt == 0
-        cent = torch.where(empty[:, None], x[torch.randint(n, (k,), generator=g, device=x.device)],
-                           sums / cnt.clamp_min(1)[:, None])
-    return cent, d.mean().item()
+def load_ecapa():
+    z = np.load(C.CACHE_DIR / "ecapa.npz")
+    return {k: z[k] for k in z.files}
+
+
+# ================================================================ NODE_V2 speech input (brain side), copied from switch_tse
+def _mel_filterbank(n_fft, sr, n_mels, fmin, fmax):
+    hz2mel = lambda f: 2595.0 * np.log10(1.0 + f / 700.0)
+    mel2hz = lambda m: 700.0 * (10 ** (m / 2595.0) - 1.0)
+    pts = mel2hz(np.linspace(hz2mel(fmin), hz2mel(fmax), n_mels + 2))
+    freqs = np.linspace(0, sr / 2, n_fft // 2 + 1)
+    fb = np.zeros((n_mels, len(freqs)), dtype=np.float32)
+    for i in range(n_mels):
+        lo, ce, hi = pts[i], pts[i + 1], pts[i + 2]
+        fb[i] = np.maximum(0.0, np.minimum((freqs - lo) / max(ce - lo, 1e-8), (hi - freqs) / max(hi - ce, 1e-8)))
+    return fb
+
+
+_FB = _mel_filterbank(512, C.SR, 28, 50.0, 5000.0)
+
+
+def mel128(wav):
+    """(N,) 16 kHz -> (28, N / 125) log-Mel, frame i centred at i / 128 s."""
+    hop = C.SR // C.EEG_FS
+    _, _, Z = signal.stft(wav, fs=C.SR, nperseg=512, noverlap=512 - hop, boundary="zeros", padded=True)
+    return np.log(_FB @ (np.abs(Z) ** 2) + 1e-8)[:, :len(wav) // hop].astype(np.float32)
+
+
+def mel_stats():
+    z = np.load(C.CACHE_DIR / "mel_stats.npz")
+    return z["mu"], z["sd"]
+
+
+# ================================================================ latents
+def load_latents(mixes):
+    """{mix: (2, T, 1024) float16 memory-mapped standardised latents}."""
+    return {m: np.load(C.CACHE_DIR / "latents" / f"{m.replace('.wav', '')}.npy", mmap_mode="r") for m in mixes}
+
+
+@torch.no_grad()
+def encode_track(dac, norm, wav, device, chunk_s=10.0, ctx_s=1.0):
+    """Whole track (N,) -> (T, 1024) standardised latents, encoded in chunks with 1 s of context each side."""
+    n_f = len(wav) // C.HOP
+    ch, ctx = int(chunk_s * C.CODEC_RATE), int(ctx_s * C.CODEC_RATE)
+    out = []
+    for f0 in range(0, n_f, ch):
+        f1 = min(n_f, f0 + ch)
+        a, b = max(0, f0 - ctx), min(n_f, f1 + ctx)
+        z = norm(dac.encode(torch.from_numpy(wav[a * C.HOP:b * C.HOP]).to(device)[None]))[0]   # (T', D)
+        out.append(z[f0 - a:f0 - a + (f1 - f0)].cpu())
+    return torch.cat(out).numpy().astype(np.float16)
 
 
 def build_cache():
-    from frontend import FrozenDAC, FrozenSSL
     C.CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    listens = load_listens()
-    stims = split_stimuli(listens, "train")
-    audio = Audio(stims)
-    rng = np.random.default_rng(C.SEED)
-    chunk = 20 * C.SR
+    for name in ("latent_stats.npz", "ecapa.npz", "mel_stats.npz"):
+        if not (C.CACHE_DIR / name).exists():
+            shutil.copy2(C.ST_CACHE / name, C.CACHE_DIR / name)
+            print(f"  {name}: copied from {C.ST_CACHE}", flush=True)
+    audio = Audio()
+    ecapa = load_ecapa()
+    missing = [m for m, _, _, _ in audio.items if m not in ecapa]
+    assert not missing, f"ecapa.npz lacks {missing[:3]}"
+    (C.CACHE_DIR / "latents").mkdir(exist_ok=True)
+    todo = [(m, split) for m, _, split, _ in audio.items
+            if not (C.CACHE_DIR / "latents" / f"{m.replace('.wav', '')}.npy").exists()]
+    if not todo:
+        print(f"latents: all {len(audio.items)} stimuli cached -> {C.CACHE_DIR}")
+        return
+    from model import FrozenDAC, LatentNorm
+    device = C.DEVICE
+    dac, norm = FrozenDAC(device), LatentNorm().to(device)
+    for m, split in todo:
+        path = C.CACHE_DIR / "latents" / f"{m.replace('.wav', '')}.npy"
+        z = np.stack([encode_track(dac, norm, audio.wav[m][c], device) for c in range(2)])
+        np.save(path, z)
+        print(f"  {m} ({split}): latents {z.shape}", flush=True)
+    print(f"Done -> {C.CACHE_DIR}")
 
-    ssl = FrozenSSL(device=device)
-    feats, per = [], C.KMEANS_FRAMES // (2 * len(stims)) + 1
-    for m in stims:
-        for ch in (0, 1):
-            x = torch.from_numpy(audio.wav[m][ch].astype(np.float32)).to(device)
-            hs = torch.cat([ssl(x[None, s:s + chunk], C.TOKEN_LAYER)[C.TOKEN_LAYER][0]
-                            for s in range(0, C.TRIAL_WAV, chunk)]).float().cpu().numpy()
-            feats.append(hs[rng.choice(len(hs), min(per, len(hs)), replace=False)])
-        print(f"  ssl layer {C.TOKEN_LAYER}: {m}", flush=True)
-    del ssl
-    feats = np.concatenate(feats)[:C.KMEANS_FRAMES]
-    cent, inertia = kmeans_gpu(torch.from_numpy(feats).float().to(device), C.N_CLUSTERS)
-    np.save(C.CACHE_DIR / "kmeans.npy", cent.cpu().numpy().astype(np.float32))
-    print(f"k-means: {C.N_CLUSTERS} clusters on {len(feats):,} frames, inertia/frame {inertia:.1f}")
-    del cent
 
-    codec = FrozenDAC(device)
-    s1, s2, n = 0.0, 0.0, 0
-    for m in stims:
-        for ch in (0, 1):
-            x = torch.from_numpy(audio.wav[m][ch].astype(np.float32)).to(device)
-            for s in range(0, C.TRIAL_WAV, chunk):
-                z = codec.encode(x[None, s:s + chunk])[0].double()
-                s1, s2, n = s1 + z.sum(1), s2 + (z ** 2).sum(1), n + z.shape[1]
-    mean = (s1 / n).cpu().numpy()
-    std = np.sqrt((s2 / n).cpu().numpy() - mean ** 2) + 1e-5
-    np.savez(C.CACHE_DIR / "latent_stats.npz", mean=mean.astype(np.float32), std=std.astype(np.float32))
-    print(f"DAC latent stats over {n:,} frames -> {C.CACHE_DIR}")
+# ================================================================ training crops
+def _photo_index(emb_starts, s, n, rng):
+    """A 3 s photo window that does not overlap [s, s + n) samples: random (rng) or nearest (rng None)."""
+    ok = np.flatnonzero((emb_starts + C.ENR_WIN_S * C.SR <= s) | (emb_starts >= s + n))
+    if rng is not None:
+        return int(rng.choice(ok))
+    return int(ok[np.argmin(np.abs(emb_starts[ok] + C.ENR_WIN_S * C.SR / 2 - (s + n / 2)))])
+
+
+def bank_start(T, f, L, rng):
+    """Start frame of an L-frame bank in a T-frame track, not overlapping the window [f, f + WIN_F): random (rng) or
+    the frames just before the window (else just after) when rng is None."""
+    ok = np.concatenate([np.arange(0, max(0, f - L + 1)), np.arange(f + C.WIN_F, max(f + C.WIN_F, T - L + 1))])
+    if rng is not None:
+        return int(rng.choice(ok))
+    return int(f - L) if f - L >= 0 else int(f + C.WIN_F)
+
+
+class Crops(Dataset):
+    """-> mix (N,), tgt (2, N), c (2, 192), has_c (bool), bank (2, BANK_F, 1024) float16, blen (2,) int."""
+
+    def __init__(self, audio, mixes, ecapa, lat, length, train=True, seed=C.SEED, p_drop=None):
+        self.audio, self.mixes, self.ecapa, self.lat = audio, mixes, ecapa, lat
+        self.length, self.train = length, train
+        self.p_drop = (C.P_DROP if train else 0.0) if p_drop is None else p_drop
+        self.rng = np.random.default_rng(seed)
+
+    def __len__(self):
+        return self.length
+
+    def __getitem__(self, i):
+        rng = self.rng if self.train else np.random.default_rng(C.SEED + 1000 + i)
+        M = self.mixes
+        if self.train and rng.random() < C.P_REMIX:            # man of one stimulus + woman of another
+            mm, mf = M[rng.integers(len(M))], M[rng.integers(len(M))]
+            tracks = [(mm, self.audio.male[mm]), (mf, 1 - self.audio.male[mf])]
+            starts = [int(rng.integers(0, (self.audio.wav[m].shape[1] - C.WIN_N) // C.HOP)) * C.HOP for m, _ in tracks]
+        else:
+            m = M[rng.integers(len(M))]
+            tracks = [(m, 0), (m, 1)]
+            s = int(rng.integers(0, (self.audio.wav[m].shape[1] - C.WIN_N) // C.HOP)) * C.HOP
+            starts = [s, s]
+        if self.train:
+            order = rng.permutation(2)                           # random lane names
+            tracks, starts = [tracks[k] for k in order], [starts[k] for k in order]
+            g = 10 ** (rng.uniform(-C.GAIN_DB, C.GAIN_DB) / 20)
+            gains = [g * 10 ** (rng.uniform(-C.TALKER_DB, C.TALKER_DB) / 20) for _ in range(2)]
+        else:
+            gains = [1.0, 1.0]
+        tgt = np.stack([self.audio.wav[m][c, s:s + C.WIN_N] * gk for (m, c), s, gk in zip(tracks, starts, gains)])
+        mix = tgt.sum(0)
+
+        # voice photos
+        ph = []
+        for (m, c), s in zip(tracks, starts):
+            e = self.ecapa[m][c]
+            ph.append(e[_photo_index(np.arange(len(e)) * C.ENR_HOP_S * C.SR, s, C.WIN_N, rng if self.train else None)])
+        ph = np.stack(ph)
+        if self.train:
+            a = rng.uniform(0, C.LEAK_MAX, 2)[:, None]
+            ph = (1 - a) * ph + a * ph[::-1] + C.EMB_NOISE * rng.standard_normal(ph.shape)
+            ph /= np.linalg.norm(ph, axis=1, keepdims=True) + 1e-8
+
+        # voice banks
+        bank = np.zeros((2, C.BANK_F, C.LATENT_DIM), np.float16)
+        blen = np.zeros(2, np.int64)
+        for k, ((m, c), s) in enumerate(zip(tracks, starts)):
+            z = self.lat[m]
+            T, f = z.shape[1], s // C.HOP
+            if self.train and rng.random() < C.BANK_DROP:
+                continue
+            L = int(rng.integers(int(C.BANK_MIN_S * C.CODEC_RATE), C.BANK_F + 1)) if self.train else C.BANK_F
+            b0 = bank_start(T, f, L, rng if self.train else None)
+            v = np.array(z[c, b0:b0 + L], np.float32)
+            if self.train:
+                q = int(rng.uniform(0, C.BANK_SWAP_MAX) * L)
+                if q:                                            # a stretch of the other voice
+                    mo, co = tracks[1 - k]
+                    zo = self.lat[mo]
+                    o0 = int(rng.integers(0, zo.shape[1] - q))
+                    p0 = int(rng.integers(0, L - q + 1))
+                    v[p0:p0 + q] = zo[co, o0:o0 + q]
+                v += rng.uniform(0, C.BANK_NOISE_MAX) * rng.standard_normal(v.shape).astype(np.float32)
+            bank[k, :L], blen[k] = v, L
+
+        has_c = not (rng.random() < self.p_drop)
+        if not has_c:
+            tgt = np.stack([mix, mix])
+            blen[:] = 0
+        f = lambda v: torch.from_numpy(np.ascontiguousarray(v, dtype=np.float32))
+        return dict(mix=f(mix), tgt=f(tgt), c=f(ph), has_c=torch.tensor(has_c), bank=torch.from_numpy(bank),
+                    blen=torch.from_numpy(blen))
 
 
 if __name__ == "__main__":

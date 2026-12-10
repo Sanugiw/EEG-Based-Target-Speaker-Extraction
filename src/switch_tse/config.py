@@ -64,6 +64,19 @@ LEFT_IDX = [i for i, c in enumerate(CHANNELS) if c[-1].isdigit() and int(c[-1]) 
 RIGHT_IDX = [MIRROR_PERM[i] for i in LEFT_IDX]
 SIDEMAP_TAG = "sidemap"                              # results/switch_tse/v2/sidemap_*, checkpoints/.../sidemap_*
 
+# ================================================================ linear matcher head (linmatch.py)
+# NODE_V2's nonlinear matcher scores AUC 0.75 on training stimuli but 0.55 on new ones (diagnose.py). A linear
+# backward model generalises across stimuli: a causal linear filter over 0-0.5 s of the encoder's subject-adapted EEG
+# reconstructs a few speech envelopes (learned linear mixes of the 28 Mel bands), compared with each talker by
+# Pearson over 2 s. The encoder (C.SIDE_RUN, the one EEG encoder) stays frozen; only this head is trained.
+LM_TAG = "linmatch"                                  # cache/.../evidence_linmatch.npz, checkpoints/.../linmatch_*.pt
+LM_COMP = 4                                          # envelope components (averaged Pearson)
+LM_LAG_S = 0.5                                       # EEG 0..0.5 s after the speech
+LM_LR, LM_WD = 1e-3, 1e-2
+LM_EPOCHS, LM_STEPS, LM_BATCH = 40, 200, 16
+LM_PATIENCE = 6                                      # epochs without a better validation AUC
+LM_TRAIN_ADAPTER = False                             # True: also fine-tune the encoder's subject adapter
+
 # ================================================================ switching module (stay/switch semi-Markov filter)
 SWITCH_RUN = "v2sw"                                  # name of the trained switching module's evidence / filter files
 MAX_AGE_S = 40.0                                     # dwell ages >= this share the last hazard bin
@@ -147,4 +160,31 @@ REFINE_CHUNK_S = 1.0                                 # decoded chunk (memory: th
 REFINE_MEL = ((512, 64), (1024, 80), (2048, 128))    # (n_fft, n_mels) of the Mel loss
 PF_NFFT, PF_HOP = 512, 128                           # mask post-filter STFT at 16 kHz
 PF_POWERS = (1.0, 2.0)                               # clean mode reports both; the loop uses the one chosen on val
+
+# ================================================================ learned refiner (refiner.py): replaces the fixed post-filter
+# A small TF network on the mixture STFT predicts a complex mask from the mixture, the generator's output and the
+# remainder, FiLM-conditioned on the talker memory (the generator's pooled DAC-latent memory vector), trained with
+# -SI-SDR. It starts at the fixed mask (power 1).
+RF_GEN = "memgen_best.pt"                            # generator whose outputs are refined (DAC-latent memory)
+RF_TAG = "refiner_dac"                               # cache/.../refiner_dac_*.npz, checkpoints/.../refiner_dac_*
+RF_STEPS, RF_W = 8, 1.0                              # sampling settings chosen on validation
+RF_VARIANTS = 2                                      # cached generator outputs per training window (memory, noise)
+RF_CH, RF_DIL = 48, ((1, 1), (2, 2), (4, 4), (8, 8), (16, 16)) * 2
+RF_BATCH, RF_LR, RF_WD = 6, 1e-3, 1e-4
+RF_EPOCHS, RF_STEPS_PER_EPOCH, RF_PATIENCE = 20, 300, 4   # the ECAPA-memory version gained most by epoch 10
+RF_DEGRADE_P, RF_DEGRADE_MAX = 0.3, 0.3              # training: sometimes add a little of the other talker to the
+                                                     # output (train-stimulus outputs are cleaner than new ones)
+
+# ================================================================ Option 1: one audio encoder-decoder pair (memgen.py)
+# No ECAPA: the talker memory is the DAC latents of 3 s of a talker (the generator's own output, or the remainder
+# after a switch), read by a learned attentive-statistics pooling inside the generator. Fine-tuned from RF_GEN.
+MG_TAG = "memgen"                                    # checkpoints/.../memgen_{best,last}.pt, results/.../*_memgen.*
+MG_MEM_S = 3.0                                       # memory length (s) = 150 DAC frames
+MEM_HOP_S = 0.5                                      # grid of memory windows in the clean tests
+MG_INIT = "refine_best.pt"                           # fresh start only (the ECAPA-era generator, deleted
+                                                     # 2026-12-10 once memgen_last.pt existed; runs resume from it)
+MG_LEAK_MAX = 0.3                                    # training memory: + up to 0.3 x the other talker's waveform
+MG_LR_NEW, MG_LR_OLD = 5e-4, 5e-5                    # pooling (new) / the rest (pre-trained)
+MG_EPOCHS, MG_STEPS, MG_PATIENCE = 12, 400, 3        # patience in sampled evaluations (every EVAL_EVERY epochs);
+                                                     # 12 epochs: ~8 min each while the GPU is shared
 

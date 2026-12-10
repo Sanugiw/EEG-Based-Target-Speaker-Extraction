@@ -293,8 +293,13 @@ class LoopState:
 
 
 @torch.no_grad()
-def run_loop(listens, store, gen, dac, norm, ecapa_net, margin_fn, device, oracle=False):
-    """-> s_c (B, N) conditional estimate at 16 kHz, w per 0.25 s step, memory embedding per step, hp."""
+def run_loop(listens, store, gen, dac, norm, ecapa_net, margin_fn, device, oracle=False, memory="ecapa", out=None):
+    """-> s_c (B, N) conditional estimate at 16 kHz, w per 0.25 s step, memory per step, hp.
+    memory "ecapa": c = ECAPA embedding (mem_steps = embedding per step). "dac" (Option 1, memgen.py): c = DAC latents
+    of the last 3 s of the output (refresh) or of the remainder (commit); mem_steps = the talker in memory per step
+    (0 / 1, from the waveform correlation of the memory audio with the two clean talkers; scoring only).
+    out (dict, DAC memory): receives "pools", the generator's pooled memory vector used for each 1 s block (B, n_blk, d),
+    for the learned refiner (refine_stream)."""
     B = len(listens)
     n_all = int(C.TRIAL_SAMPLES / C.EEG_FS * C.SR)
     xs = np.stack([load_norm(l["mix_file"])[:, :n_all] for l in listens])
@@ -305,37 +310,61 @@ def run_loop(listens, store, gen, dac, norm, ecapa_net, margin_fn, device, oracl
     s_c = mix.copy()
     sw = margin_fn.make_switcher(listens)                        # side-blind filter, or Option A (SideSwitcher)
     hp = sw.hp
-    ecapa = load_ecapa()
+    ecapa = None if memory == "dac" else load_ecapa()
     g = torch.Generator(device=device).manual_seed(C.SEED)
     t0n = int(t_start * C.SR)
-    c = embed(ecapa_net, torch.from_numpy(mix[:, t0n - 3 * C.SR:t0n]).to(device)).cpu().numpy()
+    dacmem = memory == "dac"
+    mem_n = int(C.MG_MEM_S * C.SR)
+    to_c = lambda wv: torch.from_numpy(np.ascontiguousarray(wv)).float().to(device)
+
+    def mem_of(wv):                                              # (B, n) audio -> memory
+        return norm(dac.encode(to_c(wv))) if dacmem else embed(ecapa_net, to_c(wv)).cpu().numpy()
+
+    def side_of(i, wv, lo):                                      # which clean talker the memory audio is
+        r = [abs(float(np.dot(wv, xs[i, k, lo:lo + len(wv)]))) / (np.linalg.norm(xs[i, k, lo:lo + len(wv)]) + 1e-8)
+             for k in (0, 1)]
+        return int(r[1] > r[0])
+
+    c = mem_of(mix[:, t0n - 3 * C.SR:t0n])
+    mem_wave, mem_lo = mix[:, t0n - mem_n:t0n].copy(), np.full(B, t0n - mem_n)
     if C.START == "random" and not oracle:                      # neutral start: a random one of the two talkers
         seg = torch.from_numpy(mix[:, :win_n]).to(device)
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            x = sample(gen, norm(dac.encode(seg)), torch.from_numpy(c).float().to(device), 1.0, generator=g)
+            x = sample(gen, norm(dac.encode(seg)), c if dacmem else to_c(c), 1.0, generator=g)
         y = dac.decode(norm.inverse(x.float()), win_n).cpu().numpy()
         streams = (y, mix[:, :win_n] - y)
         pick = np.array([zlib.crc32(f"{l['subject']}_t{l['trial']}".encode()) % 2 for l in listens])
         chosen = np.where(pick[:, None] == 0, streams[0], streams[1])
         s_c[:, :win_n] = chosen
-        c = embed(ecapa_net, torch.from_numpy(chosen[:, win_n - 3 * C.SR:]).to(device)).cpu().numpy()
+        c = mem_of(chosen[:, win_n - 3 * C.SR:])
+        mem_wave, mem_lo = chosen[:, win_n - mem_n:].copy(), np.full(B, win_n - mem_n)
     if not oracle:
         margin_fn.set_listens(store, listens)
     pause, last_commit = np.full(B, -1e9), np.full(B, -1e9)
-    w_steps, mem_steps = np.ones((B, len(grid))), np.zeros((B, len(grid), 192))
+    w_steps = np.ones((B, len(grid)))
+    mem_steps = np.zeros((B, len(grid)), int) if dacmem else np.zeros((B, len(grid), 192))
     gi = 0
+    pools = np.zeros((B, n_blk, C.HIDDEN), np.float32) if dacmem else None
     for k in range(n_blk):
         t = t_start + k
         if oracle:
+            sides = []
             for i, l in enumerate(listens):
                 side = l["labels"][min(int(t * C.EEG_FS), C.TRIAL_SAMPLES - 1)]
                 side = 0 if side < 0 else int(side)
-                kk = max(0, min(int((t - C.ENR_WIN_S) / C.ENR_HOP_S), ecapa[l["mix_file"]].shape[1] - 1))
-                c[i] = ecapa[l["mix_file"]][side, kk]
+                sides.append(side)
+                if not dacmem:
+                    kk = max(0, min(int((t - C.ENR_WIN_S) / C.ENR_HOP_S), ecapa[l["mix_file"]].shape[1] - 1))
+                    c[i] = ecapa[l["mix_file"]][side, kk]
+            if dacmem:                                           # the true talker's clean last 3 s
+                lo = int(t * C.SR) - mem_n
+                c = mem_of(xs[np.arange(B), np.array(sides), lo:lo + mem_n])
         a0 = int((t + 1) * C.SR) - win_n
         seg = torch.from_numpy(mix[:, a0:a0 + win_n]).to(device)
+        if dacmem:
+            pools[:, k] = gen.pool(c).float().cpu().numpy()
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            x = sample(gen, norm(dac.encode(seg)), torch.from_numpy(c).float().to(device), 1.0, generator=g)
+            x = sample(gen, norm(dac.encode(seg)), c if dacmem else to_c(c), 1.0, generator=g)
         y = dac.decode(norm.inverse(x.float()), win_n).cpu().numpy()
         b0 = int(t * C.SR)
         ramp = np.linspace(0, 1, xf)[None]
@@ -346,8 +375,11 @@ def run_loop(listens, store, gen, dac, norm, ecapa_net, margin_fn, device, oracl
         t1 = t + 1
         rem = mix - s_c
         lo, hi = int((t1 - C.ENR_WIN_S) * C.SR), int(t1 * C.SR)
-        emb = embed(ecapa_net, torch.from_numpy(np.concatenate([s_c[:, lo:hi], rem[:, lo:hi]])).to(device)).cpu().numpy()
-        a_emb, b_emb = emb[:B], emb[B:]
+        if dacmem:
+            a_emb, b_emb = mem_of(s_c[:, hi - mem_n:hi]), mem_of(rem[:, hi - mem_n:hi])
+        else:
+            emb = mem_of(np.concatenate([s_c[:, lo:hi], rem[:, lo:hi]]))
+            a_emb, b_emb = emb[:B], emb[B:]
         steps = [j for j in range(gi, len(grid)) if grid[j] <= t1 + 1e-6]
         if steps:
             f0 = int((t1 - 4.0) * C.SR)
@@ -360,17 +392,42 @@ def run_loop(listens, store, gen, dac, norm, ecapa_net, margin_fn, device, oracl
                         sw.commit(i)
                         p_other[i] = 1 - p_other[i]
                         c[i], last_commit[i], pause[i] = b_emb[i], gt, gt + C.MEM_PAUSE_S
+                        mem_wave[i], mem_lo[i] = rem[i, hi - mem_n:hi], hi - mem_n
                 w_steps[:, j] = S.guidance(p_other, hp["gamma"])
-                mem_steps[:, j] = c
+                mem_steps[:, j] = [side_of(i, mem_wave[i], mem_lo[i]) for i in range(B)] if dacmem else c
             gi = steps[-1] + 1
         for i in range(B):
             if t1 >= pause[i]:
-                v = (1 - C.MEM_RHO) * c[i] + C.MEM_RHO * a_emb[i]
-                c[i] = v / (np.linalg.norm(v) + 1e-8)
+                if dacmem:                                       # the memory = the output's last 3 s
+                    c[i], mem_wave[i], mem_lo[i] = a_emb[i], s_c[i, hi - mem_n:hi], hi - mem_n
+                else:
+                    v = (1 - C.MEM_RHO) * c[i] + C.MEM_RHO * a_emb[i]
+                    c[i] = v / (np.linalg.norm(v) + 1e-8)
+    if out is not None:
+        out["pools"] = pools
     return s_c, w_steps, mem_steps, hp
 
 
-def score_loop(listens, s_c, w_steps, oracle_s=None, s_pf=None, oracle_pf=None):
+@torch.no_grad()
+def refine_stream(net, mix, s, pools, device, t_start=4.0):
+    """The learned refiner over a closed-loop stream, block by block as the loop runs: for each 1 s block the 4 s
+    window ending with it (mixture and stream), the pooled memory vector of that block; the block's last 1 s is kept,
+    with the loop's 50 ms cross-fade. mix, s (B, N); pools (B, n_blk, d) -> refined stream (B, N)."""
+    win_n, blk_n, xf = int(C.WIN_S * C.SR), C.SR, int(0.05 * C.SR)
+    r = s.copy()
+    ramp = np.linspace(0, 1, xf)[None]
+    for k in range(pools.shape[1]):
+        t = t_start + k
+        a0, b0 = int((t + 1) * C.SR) - win_n, int(t * C.SR)
+        y = net(torch.from_numpy(mix[:, a0:a0 + win_n]).float().to(device),
+                torch.from_numpy(s[:, a0:a0 + win_n]).float().to(device),
+                torch.from_numpy(pools[:, k]).float().to(device)).cpu().numpy()
+        r[:, b0 - xf:b0] = (1 - ramp) * r[:, b0 - xf:b0] + ramp * y[:, -blk_n - xf:-blk_n]
+        r[:, b0:b0 + blk_n] = y[:, -blk_n:]
+    return r
+
+
+def score_loop(listens, s_c, w_steps, oracle_s=None, s_pf=None, oracle_pf=None, s_rf=None, oracle_rf=None):
     rows = []
     for i, l in enumerate(listens):
         x8 = S.audio8k(l["mix_file"])
@@ -378,6 +435,8 @@ def score_loop(listens, s_c, w_steps, oracle_s=None, s_pf=None, oracle_pf=None):
         or8 = to8k(oracle_s[i]) if oracle_s is not None else None
         pf8 = to8k(s_pf[i]) if s_pf is not None else None
         opf8 = to8k(oracle_pf[i]) if oracle_pf is not None else None
+        rf8 = to8k(s_rf[i]) if s_rf is not None else None
+        orf8 = to8k(oracle_rf[i]) if oracle_rf is not None else None
         for a, b, side in S.segments_of(l):
             tt = np.arange(a, b) / C.METRIC_SR
             kk = np.clip(np.searchsorted(l["times"], tt, side="right") - 1, 0, w_steps.shape[1] - 1)
@@ -394,6 +453,11 @@ def score_loop(listens, s_c, w_steps, oracle_s=None, s_pf=None, oracle_pf=None):
                 r.update(score((1 - w) * xm + w * pf8[a:b], ref, None, "gated_pf"))
             if opf8 is not None:
                 r.update(score(opf8[a:b], ref, oth, "oracle_pf"))
+            if rf8 is not None:                                 # learned refiner of the same streams
+                r.update(score(rf8[a:b], ref, oth, "hard_rf"))
+                r.update(score((1 - w) * xm + w * rf8[a:b], ref, None, "gated_rf"))
+            if orf8 is not None:
+                r.update(score(orf8[a:b], ref, oth, "oracle_rf"))
             rows.append(r)
     return rows
 
@@ -411,7 +475,9 @@ def memory_sides(listens, mem_steps):
 def loop_table(res, rows, hp):
     names = {"hard": "closed loop, hard (w = 1)", "gated": "closed loop, gated",
              "oracle": "oracle memory (true labels)", "hard_pf": "closed loop, hard + post-filter",
-             "gated_pf": "closed loop, gated + post-filter", "oracle_pf": "oracle memory + post-filter"}
+             "gated_pf": "closed loop, gated + post-filter", "oracle_pf": "oracle memory + post-filter",
+             "hard_rf": "closed loop, hard + learned refiner", "gated_rf": "closed loop, gated + learned refiner",
+             "oracle_rf": "oracle memory + learned refiner"}
     dec, mx = res["decisions"], res["mixture"]
     lines = ["## Closed loop on the test listens (switching module inside the TSE block, normalised audio)", "",
              f"NODE_V2 copy, evidence `{res['evidence_run']}` (chosen on validation); start: {C.START}; theta "
@@ -442,13 +508,20 @@ def main():
     ap.add_argument("--split", choices=["val", "test"], default="test", help="clean mode only")
     ap.add_argument("--steps", type=int, default=None, help="Euler steps (default C.N_STEPS)")
     ap.add_argument("--pf_power", type=float, default=C.PF_POWERS[-1], help="loop: post-filter power")
+    ap.add_argument("--refiner", action="store_true", help="loop, DAC memory: also the learned refiner (refiner.py)")
+    ap.add_argument("--memory", choices=["ecapa", "dac"], default="ecapa",
+                    help="loop: talker memory = ECAPA embedding (default) or DAC latents (Option 1, memgen.py)")
     ap.add_argument("--switch", choices=["blind", "sidemap"], default="blind",
                     help="loop: side-blind filter (default) or Option A, the side-aware 4-state filter (sidemap.py)")
     args = ap.parse_args()
     device = "cuda"
     if args.steps:
         C.N_STEPS = args.steps
-    gen = load_generator(C.CKPT_DIR / args.gen, device=device)
+    if args.memory == "dac":
+        from memgen import load_memgen
+        gen = load_memgen(C.CKPT_DIR / args.gen, device=device)
+    else:
+        gen = load_generator(C.CKPT_DIR / args.gen, device=device)
     dac, norm = FrozenDAC(device), LatentNorm().to(device)
     C.OUT_DIR.mkdir(parents=True, exist_ok=True)
     gtag = "" if args.gen == "best.pt" else "_" + args.gen.replace(".pt", "")
@@ -465,31 +538,49 @@ def main():
             margin_fn.run = run
             listens = [l for l in S.load_evidence(S.load_listens(), run, C.LOOP_EVIDENCE) if l["split"] == "test"]
         print(f"closed-loop evidence: {run}", flush=True)
-        net_ecapa, store = ecapa_model(device), margin_fn.store
+        net_ecapa, store = (None if args.memory == "dac" else ecapa_model(device)), margin_fn.store
         listens = listens[:args.max_listens]
         s_all, w_all, m_all, o_all, hp = [], [], [], [], None
+        rf_all, orf_all = [], []
+        if args.refiner:
+            from refiner import load_refiner
+            rnet = load_refiner(device)
         for i in range(0, len(listens), C.LOOP_BATCH):
             chunk = listens[i:i + C.LOOP_BATCH]
-            s_c, w, mem, hp = run_loop(chunk, store, gen, dac, norm, net_ecapa, margin_fn, device)
+            ext, oext = {}, {}
+            s_c, w, mem, hp = run_loop(chunk, store, gen, dac, norm, net_ecapa, margin_fn, device, memory=args.memory,
+                                       out=ext)
             s_all.append(s_c); w_all.append(w); m_all.append(mem)
             if not args.no_oracle:
-                o_all.append(run_loop(chunk, store, gen, dac, norm, net_ecapa, margin_fn, device, oracle=True)[0])
+                o_all.append(run_loop(chunk, store, gen, dac, norm, net_ecapa, margin_fn, device, oracle=True,
+                                      memory=args.memory, out=oext)[0])
+            if args.refiner:
+                mx = np.stack([load_norm(l["mix_file"])[:, :s_c.shape[1]].sum(0) for l in chunk])
+                rf_all.append(refine_stream(rnet, mx, s_c, ext["pools"], device))
+                if not args.no_oracle:
+                    orf_all.append(refine_stream(rnet, mx, o_all[-1], oext["pools"], device))
             print(f"  {min(i + C.LOOP_BATCH, len(listens))}/{len(listens)} listens", flush=True)
         w = np.concatenate(w_all)
         s_c = np.concatenate(s_all)
         o_s = np.concatenate(o_all) if o_all else None
         mixes = np.stack([load_norm(l["mix_file"])[:, :s_c.shape[1]].sum(0) for l in listens])
         pf = lambda st: postfilter(torch.from_numpy(st).float(), torch.from_numpy(mixes).float(), args.pf_power).numpy()
-        rows = score_loop(listens, s_c, w, o_s, pf(s_c), pf(o_s) if o_s is not None else None)
+        s_rf = np.concatenate(rf_all) if rf_all else None
+        o_rf = np.concatenate(orf_all) if orf_all else None
+        rows = score_loop(listens, s_c, w, o_s, pf(s_c), pf(o_s) if o_s is not None else None, s_rf, o_rf)
         keys = ["hard", "gated", "hard_pf", "gated_pf"] + ([] if args.no_oracle else ["oracle", "oracle_pf"])
+        keys += (["hard_rf", "gated_rf"] + ([] if args.no_oracle else ["oracle_rf"])) if args.refiner else []
         res = summary(rows, keys)
-        res.update(params=hp, decisions=S.decision_metrics(listens, memory_sides(listens, np.concatenate(m_all))),
+        sides = list(np.concatenate(m_all)) if args.memory == "dac" else memory_sides(listens, np.concatenate(m_all))
+        res.update(params=hp, decisions=S.decision_metrics(listens, sides), memory=args.memory,
                    mean_w=float(np.mean([r["mean_w"] for r in rows])), start=C.START, evidence_run=run,
                    steps=C.N_STEPS, pf_power=args.pf_power, generator=args.gen)
         text = loop_table(res, rows, hp)
         res["segments"] = rows
     split = args.split if args.mode == "clean" else "test"
     stag = "_sidemap" if args.mode == "loop" and args.switch == "sidemap" else ""
+    stag += "_dacmem" if args.mode == "loop" and args.memory == "dac" else ""
+    stag += "_refiner" if args.mode == "loop" and args.refiner else ""
     tag = args.tag or f"{split}_{args.mode}{gtag}{stag}" + (f"_n{args.max_listens}" if args.max_listens else "")
     with open(C.OUT_DIR / f"{tag}.json", "w") as f:
         json.dump(res, f, indent=1, default=float)

@@ -1,58 +1,73 @@
-# gen_switch_tse: generative EEG-guided TSE with attention switching
+# gen_switch_tse: NeuroDAC-Flow (EEG-guided generative TSE with attention switching)
 
-Implements the architecture spec "Generative EEG-guided target speaker extraction with attention switching"
-(December 2026). The EEG encoder is this code base's **NODE_V2 encoder** (`src/NODE_V2`), loaded from
-`checkpoints/NODE_V2/conv_s0_fs/stage2_best.pt` and fine-tuned.
+Implements `Docs/NeuroDAC_Flow_extractor_design.pdf` (simple version; detailed one in `Docs/extractor_design/`).
+**Idea:** from the mono mixture, a generative model makes **both voices** (lane A and lane B, flow matching on DAC
+latents); a small **cleaner** puts the mixture's phase back; the **EEG only chooses** which voice to play, and plays
+the mixture when unsure. It is `switch_tse` with these changes:
+
+| | `switch_tse` v2 | here |
+|---|---|---|
+| generator makes | one voice (the one in memory) | both voices at once (two lanes that attend to each other) |
+| voice memory | one ECAPA photo | photo + bank of the last 8 s of that voice's DAC latents (memory attention) |
+| after the DAC decoder | fixed post-filter | trained two-voice cleaner (mask on the mixture STFT, A + B = mixture) |
+| brain matcher compares | output vs mixture − output | voice A vs voice B |
 
 ```
-mono mixture x = L + R ─► Conv-TasNet ─► s1, s2 ─┐
-        │                                        ├─► frozen XLS-R-53 (25 layers, 50 Hz) ─► F_mix, F1, F2
-        └────────────────────────────────────────┘
-EEG (62 ch, 128 Hz) ─► soft latency shift (±1 s) ─► NODE_V2 encoder ─► [e(t), h(t)] at 50 Hz
-   cross-attention (Q = EEG, K = V = F_i, shared, frame t sees t−2 s … t+0.5 s) ─► m1, m2
-   causal GRU switch head on [q,m1,m2] and [q,m2,m1] ─► α = a12 − a21 (antisymmetric), p_sw (symmetric)
-   gate g = Smooth(σ(α / (τ0 + λ p_sw))), smoothing kernel at p_sw peaks, MC-dropout u(t)
-C = g F1 + (1 − g) F2 ─► semantic generator (AR transformer, k-means tokens of XLS-R layer 12)
-                      ─► acoustic generator (OT-CFM DiT on DAC latents, conditioned on q, C, F_mix) ─► DAC decoder
+mixture ─► DAC enc ─► two-lane flow-matching DiT (8 Euler steps) ◄── voice memory A / B (photo + 8 s bank)
+                          └─► DAC dec ─► cleaner ─► voice A, voice B ─┬─► player: w·(played voice) + (1 − w)·mixture
+EEG ─► NODE_V2 (side-blind, frozen) ─► e(t), h(t) ─► matcher(A vs B) ─► stay/switch filter ─┘   (w from P(other))
 ```
 
-| Spec item | Code |
+| File | What |
 |---|---|
-| eq. 1 separator | `frontend.ConvTasNet`, PIT SI-SDR (`pit_si_sdr`) |
-| eq. 2 frozen SSL + learned layer sum | `frontend.FrozenSSL`, `LayerMix` (one for the gate, one for the generators) |
-| eq. 3 latency alignment | `gate.SoftShift` (`ALIGN_AT = "eeg"` on raw EEG as in the spec, or `"feat"`) |
-| eq. 4 EEG encoder | NODE_V2 `Encoder` (conv time branch + GRU, hazard head), `gate.build_node_encoder` |
-| eqs. 5–7 cross-attention, switch head, soft gate | `gate.CrossAttn`, `SwitchHead`, `SoftGate` |
-| eq. 8 gated conditioning | `model.stage2_loss`, `evaluate.generate` |
-| eqs. 9–11 semantic tokens, flow matching, codec | `generator.SemanticGen`, `AcousticGen`; `frontend.FrozenDAC` |
-| eq. 12 MC-dropout | `gate.mc_uncertainty` |
-| losses L_AAD, L_tv-sw, L_smooth, L_sem, L_flow | `gate.gate_losses`, `generator.*.loss` |
+| `config.py` | all settings (paths, split, memory, generator, losses, cleaner, brain side, loop) |
+| `data.py` | stimuli (loudness-normalised), photos, full-track latent cache, training crops (`Crops`: man of one stimulus + woman of another, random lane names, spoiled memories) |
+| `model.py` | frozen DAC, two-lane generator (`Generator`, `DSBlock`, 162 M parameters, 69.6 M new), flow / sound / "adds up" losses, sampler, `Cleaner` (0.2 M), fixed two-voice mask |
+| `eeg.py` | NODE_V2 parts, copied unchanged from `switch_tse/eeg.py` |
+| `brain.py` | listens, stay/switch filter state, NODE_V2 margin of A vs B, segment scoring (from `switch_tse`) |
+| `train.py` | `--stage gen` (generator) and `--stage cleaner`; resumable; one `EPOCH` line per epoch |
+| `evaluate.py` | `--mode clean` (OP1), `--mode loop` (OP2 + OP3 + shuffled-EEG control), `--mode all` |
+| `run_all.sh` | everything end to end; each GPU step waits for free GPU memory (`queue_gpu.sh`) |
 
-Departures from the spec (all in `config.py`):
-- **SSL encoder:** XLS-R-53 (multilingual, already cached) instead of WavLM-Large. WavLM is a one-line change but means a 1.2 GB download.
-- **No L_ASR:** AASD has no transcripts.
-- **Extra loss L_sw:** p_sw gets its own BCE against ±2 s switch triangles, because nothing in the spec supervises it.
-- **TV term:** L_tv-sw uses a detached p_sw.
-- **R(g):** taken as the squared deviation of g from its ±0.5 s moving average.
-- **Training data for stages 0–1:** AASD's own two talkers, remixed. There is no large Mandarin corpus on disk; set `EXTRA_SPEECH_GLOB` to add one.
-- **Mamba:** the spec's CNN + Mamba encoder is replaced by NODE_V2 (CNN + GRU), as requested.
-
-## Files
-
-`config.py` · `data.py` (`python data.py`: k-means tokenizer + DAC latent stats, ~3 MB) · `frontend.py` ·
-`gate.py` · `generator.py` · `model.py` (`python model.py`: self-test) · `train.py` · `evaluate.py`
-
-## Commands (cd src/gen_switch_tse; PY=../../.venv/bin/python)
+## Commands (`cd src/gen_switch_tse; PY=../../.venv/bin/python`)
 
 ```bash
-$PY model.py                       # self-test on random weights (~1 min)
-$PY data.py                        # ~5 min
-$PY train.py --stage 0             # separator
-$PY train.py --stage 1             # generators (no EEG)
-$PY train.py --stage 2             # EEG branch + gate, generators frozen
-$PY train.py --stage 3             # joint fine-tune (add --tune_sep to include the separator)
-$PY evaluate.py --oracle_gate      # test split -> results/gen_switch_tse/test_full/
+$PY data.py                                   # cache: photos + stats (copied from switch_tse v2), latents (~0.8 GB)
+NDF_DEVICE=cpu $PY train.py --smoke --tiny    # code check on the CPU (small random generator)
+$PY train.py --stage gen                      # generator (warm start), resumable
+$PY train.py --stage cleaner                  # cache generator outputs, train the cleaner
+$PY evaluate.py --mode all                    # test: OP1 clean, then OP2 / OP3 loop
+$PY evaluate.py --mode loop --max_stimuli 2 --max_listens 8     # quick loop check
+tmux new -d -s ndf 'bash run_all.sh'          # all of the above, queued for GPU memory
 ```
 
-Splits: StimList TrialID, val 3, 11, …, 59 and test 7, 15, …, 61 (the same as NODE_V2, switch_tse and flowtse),
-labels from `cache/Encoder_NODE/listens.json`. Training crops are fully labelled. Evaluation starts scoring at the first marker.
+Outputs: `cache|checkpoints|results/gen_switch_tse/ndf/` (the earlier gen_switch_tse run's files stay in the parent
+folders). Results: `results/gen_switch_tse/ndf/test_clean.md|json`, `test_loop.md|json`, `loop_streams.npz`,
+logs `run_all.log`; histories `checkpoints/gen_switch_tse/ndf/{gen,cleaner}_history.json`.
+
+## Evaluation (test split, 8 kHz, same protocol as `switch_tse`)
+
+- **OP1, correct memory:** 4 s windows every 2 s of the 8 test stimuli, both voices; memory from clean audio
+  (photo from the nearest non-overlapping 3 s, bank = the 8 s before the window). Outputs: generator, fixed mask,
+  cleaner; also "photo only" and 16 steps. Directly comparable with `switch_tse`'s `test_clean` (+3.14 dB raw,
+  +7.05 dB with its post-filter).
+- **Loop:** the voices never depend on the EEG, so the 1 s loop runs once per test stimulus: SepFormer bootstrap
+  on 0–4 s, then each second the window [t − 3, t + 1) → both voices → cleaner → A/B name check → newest second →
+  memory update when confident. Then for each of the 144 test listens:
+  **OP3** EEG decisions (NODE_V2 margin A − B → filter → played voice; hard and gated outputs),
+  **OP2** true attention (the slot holding the attended talker), and the **shuffled-EEG control** (EEG of another
+  test listen of the same subject). Scored per true attention segment after the first decision.
+
+## Departures from the design (first implementation)
+
+- **No AISHELL-1 pretraining yet** (design step 4): ~15 GB download and speaker exclusion; the disk is nearly full.
+  Training uses the 46 AASD training stimuli with cross-stimulus remixing.
+- **Warm start:** the lanes start from the first `switch_tse` v2 generator that exists (`C.INIT_CANDIDATES`:
+  `refine_best.pt`, `best.pt`, `memgen_best.pt`; all trained on the same training stimuli), loading every tensor
+  whose shape matches. `refine_best.pt` and `best.pt` were deleted on 10 Dec 2026 (18:30), so the run uses
+  `memgen_best.pt`: the same network with a DAC-latent memory pooling instead of the photo projection, which then
+  starts at zero and is learned. The new cross-lane and memory attention start switched off (zero adaLN gates).
+  This keeps its block design (GELU MLP, width 640, 12 blocks) instead of the PDF's 512-wide GEGLU starting point.
+- **Brain side not refitted** (design step D): the stay/switch filter and thresholds are `switch_tse`'s, fitted on
+  the validation listens with margins of the clean talkers (`LOOP_RUN = node_pretrained`, chosen there on validation).
+- Guidance fixed at w = 1 (best in `switch_tse`), so no unconditional pass when sampling.
