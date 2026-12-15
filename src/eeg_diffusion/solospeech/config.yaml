@@ -1,0 +1,64 @@
+paths:
+  node_ckpt: checkpoints/NODE_V2/convside_s0_fs/stage2_best.pt
+  cache: cache/eeg_diffusion/solospeech
+  checkpoints: checkpoints/eeg_diffusion/solospeech
+  results: results/eeg_diffusion/solospeech
+
+data:
+  sr: 16000
+  eeg_fs: 128
+  node_fs: 64
+  latent_fs: 50
+  win_s: 4.0
+  eeg_ctx_s: 1.0            # EEG history fed to the causal resampler before the window starts
+  warmup_s: 2.0             # NODE_V2 warm-up: windows start at >= 2 s (DAC frame 100)
+  grid_s: 0.5               # window starts on a 0.5 s grid = 25 DAC frames = 32 EEG frames (exact alignment)
+  p_switch: 0.5             # fraction of training windows that contain an attention switch
+  gain_db: 6.0              # random gain on mixture and target (training only)
+  stats_windows: 1024
+
+model:
+  cond: e_ear_haz           # none | e | e_ear | e_ear_haz | oracle
+  latent_dim: 1024
+  eeg_dim: 256
+  hidden_dim: 256
+  num_layers: 8
+  num_heads: 8
+  ffn_dim: 1024
+  dropout: 0.1
+  positional_encoding: rope
+  long_skip_connections: true
+  prediction_type: v_prediction
+
+diffusion:
+  num_train_timesteps: 1000
+  beta_schedule: squaredcos_cap_v2
+  rescale_betas_zero_snr: true
+  prediction_type: v_prediction
+  sampler: ddim
+  num_inference_steps: 20
+  timestep_spacing: trailing
+  clip_sample: false
+
+training:
+  epochs: 200
+  steps_per_epoch: 360      # optimizer steps; ~= one pass over the non-overlapping 4 s train windows at batch 32
+  batch_size: auto          # largest micro-batch that fits the free GPU memory; effective batch kept at 32
+  effective_batch: 32
+  gradient_accumulation_steps: 4
+  optimizer: AdamW
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  gradient_clip_norm: 1.0
+  lr_scheduler: cosine
+  warmup_steps: 1000
+  mixed_precision: bf16
+  ema_decay: 0.999
+  seed: 42
+  early_stopping_patience: 25
+  val_every: 2              # epochs between sampled validation SI-SDRi
+  val_windows: 96
+  val_loss_windows: 256
+  periodic_every: 10
+  keep_periodic: 2          # disk: only the newest periodic checkpoints are kept
+  num_workers: 4

@@ -1,0 +1,388 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit}
+\newcommand{\code}[1]{\texttt{#1}}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\sloppy
+
+\title{The two encoders for EEG-guided diffusion extraction\\[2pt]
+\large NODE\_V2 (EEG) and DAC (speech mixture) on the AASD dataset}
+\author{AASD project, branch \code{Imesh}}
+\date{8 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+The extraction model under development is a conditional diffusion model that takes a single-channel
+mixture of two talkers and the listener's EEG and generates the attended talker. It needs two
+latent representations on a common time grid: one of the EEG and one of the mixed speech. This
+document collects everything the repository already provides for both. The EEG side is the trained,
+causal \textbf{NODE\_V2} encoder (\code{src/NODE\_V2}); the speech side is the frozen
+\textbf{Descript Audio Codec (DAC)} 16\,kHz encoder (as used in \code{src/switch\_tse} and
+\code{src/neurocodec}). We describe their architectures, outputs, checkpoints and measured
+performance, the learned resampler that aligns them (\code{src/eeg\_diffusion/resample.py}), and
+plots of both latents for one listen.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section{Setting}
+
+\textbf{Data.} 18 subjects listen to 60\,s dichotic two-talker stimuli (channel 0 = left ear, channel 1 =
+right ear, 16\,kHz) and switch attention between ears several times per trial; 62-channel EEG is
+recorded at 128\,Hz. Markers 179/184 give the attended ear. In this work the mixture is the
+\emph{sum of the two talkers}, $m(t) = s_L(t) + s_R(t)$, so the extractor sees no spatial cue.
+
+\textbf{Split.} By StimList TrialID, the same as every TSE folder: validation 3, 11, 19, 27, 35, 43, 51, 59;
+test 7, 15, 23, 31, 39, 47, 55, 61; the rest train. 144 test listens (subject $\times$ trial).
+
+\textbf{Overall pipeline.}
+
+\begin{center}
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[node distance=6mm and 9mm, >=Stealth,
+  box/.style={draw, rounded corners, align=center, minimum height=9mm, font=\small},
+  lat/.style={draw, fill=gray!10, align=center, font=\small}]
+\node[box] (eeg) {EEG\\62 ch, 128 Hz};
+\node[box, right=of eeg, fill=blue!8] (node) {NODE\_V2\\(frozen)};
+\node[lat, right=of node] (e) {$e(t)$, 64-d\\64 Hz};
+\node[box, right=of e, fill=orange!10] (rs) {resampler\\(learned)};
+\node[box, below=14mm of eeg] (mix) {mixture\\$s_L + s_R$, 16 kHz};
+\node[box, right=of mix, fill=green!8] (dac) {DAC encoder\\(frozen)};
+\node[lat, right=of dac] (z) {$z_{mix}$, 1024-d\\50 Hz};
+\node[box, right=22mm of z, fill=red!8, minimum height=24mm] (diff) {diffusion\\model};
+\node[box, right=of diff, fill=green!8] (dec) {DAC\\decoder};
+\node[box, right=of dec] (out) {attended\\talker};
+\draw[->] (eeg) -- (node); \draw[->] (node) -- (e); \draw[->] (e) -- (rs);
+\draw[->] (rs.east) -| node[pos=0.75, right, font=\scriptsize]{$e'(t)$, 50 Hz} (diff.north);
+\draw[->] (mix) -- (dac); \draw[->] (dac) -- (z); \draw[->] (z) -- (diff.west |- z);
+\draw[->] (diff) -- node[above, font=\scriptsize]{$\hat z$} (dec); \draw[->] (dec) -- (out);
+\end{tikzpicture}}
+\end{center}
+
+The encoder and decoder only reconstruct audio; mixture in gives mixture out. Choosing and extracting
+the talker is the diffusion model's job, driven by the EEG conditioning.
+
+%=====================================================================
+\section{EEG encoder: NODE\_V2}
+
+\subsection{Purpose and design constraints}
+NODE\_V2 is a \textbf{causal two-branch EEG encoder} built to be the EEG side of a TSE system whose
+separator only hears the mono mixture. Three constraints are enforced and checked by
+\code{python model.py}:
+\begin{itemize}
+\item \textbf{Causal:} no output at frame $t$ reads EEG after $t$, so it can run online in front of a
+  streaming separator.
+\item \textbf{64\,Hz output:} one EEG frame per 16\,kHz STFT frame with a 250-sample hop; a 2\,s window is 128 frames.
+\item \textbf{Side-blind (default):} the switch branch is exactly invariant to swapping the hemispheres,
+  because a mono mixture has no left or right. A \emph{side-aware} variant drops this (\S\ref{sec:side}).
+\end{itemize}
+
+\subsection{Input}
+EEG from \code{cache/Encoder\_NODE/} (band-pass 0.5--32\,Hz, z-scored, Euclidean-aligned per subject),
+62 channels at 128\,Hz, followed by a learned $62\times62$ \textbf{subject adapter}. Each trial starts with
+a 2\,s warm-up whose outputs are not scored.
+
+\subsection{Architecture}
+
+\paragraph{Time branch (fast, ``which talker'').} Three variants (\code{--time}):
+\begin{itemize}
+\item \code{conv} (Encoder\_NODE's front-end, the baseline): $62\to32$ learned spatial filters,
+  a causal gated multi-resolution depthwise conv block (kernels 3/7/15, dilations 1/2/4, softmax gate,
+  from SAASDNet), stride-2 conv $128\to64$\,Hz, projection to 64 features.
+\item \code{attn}: every electrode is a token. A shared causal tokenizer (conv + multi-resolution block,
+  32 features, $128\to64$\,Hz) is followed by \textbf{electrode position encoding} (Fourier features of the
+  3-D position, $\sin/\cos$ at $2^0..2^5$, as in REVE; plus a causal conv over the 4 nearest scalp
+  neighbours, as CBraMod's ACPE), then \textbf{spatial attention} across the 62 tokens of each frame
+  (4 heads, pre-norm, FFN) and \textbf{8 learned pooling queries} (input-dependent spatial filters).
+\item \code{attn\_nopos}: \code{attn} without the position terms.
+\end{itemize}
+The 64-d control signal feeds a \textbf{fast GRU} (64 units, state $z_f$); a LayerNorm + linear head gives
+\[ e(t) \in \mathbb{R}^{64} \text{ at } 64\text{ Hz.} \]
+
+\paragraph{Switch branch (slow, ``when does attention switch'').} Two variants (\code{--switch}):
+\begin{itemize}
+\item \code{spec}: causal FIR band power (delta 1--4, theta 4--8, alpha 8--13, beta 13--30\,Hz; 97 taps;
+  1\,s causal average) per electrode. Lateralization $L = P_{left} - P_{right}$ over 27 mirrored pairs
+  and a symmetric power $S$. Only mirror-invariant features enter: with $u = W L$ (no bias, so $u$ is odd
+  under a hemisphere swap), $u(t)\,u(t-\ell)$, $|u(t)-u(t-\ell)|$ and changes of $S$, for lags
+  $\ell \in \{0.5, 1, 2\}$\,s. A slow GRU (32 units) follows.
+\item \code{fs}: Encoder\_NODE's slow GRU (32 units) on the fast state $z_f$.
+\end{itemize}
+A linear layer on the slow state gives the \textbf{switch hazard} $h(t)$: the logit that attention is
+switching now, from the EEG alone.
+
+\paragraph{Heads.}
+\begin{itemize}
+\item \textbf{Speech tower:} 28-band log-Mel per talker (128\,Hz, \code{cache/audio\_feats.npz}) $\to$
+  avg-pool to 64\,Hz $\to$ $1\times1$ conv to 64-d $\to$ 3 residual dilated convs (dilation 1/2/4) $\to$
+  64-d. This is NODE\_V2's own small speech encoder, used only for matching.
+\item \textbf{Matcher:} windowed Pearson correlation between $e(t)$ and each talker's embedding, mixed over
+  EEG lags 0--0.5\,s with learned softmax weights.
+\item \textbf{Tracker:} a leaky integrator of the matching margin $m$, $\dot u = -\kappa (u - \alpha m)$,
+  gate $g = \sigma(u/\tau)$, with $\kappa$ and $\tau$ driven by the slow state; one decision every 0.25\,s
+  from the last 2\,s.
+\item \textbf{Fusion probe (stage 3):} mixture log-Mel frames (queries) cross-attend to the last 2\,s of
+  $e(t)$ (keys/values), with the attention temperature raised by the hazard; predicts the attended talker's
+  log-Mel. This is a prototype of the EEG--speech fusion a diffusion model would need.
+\end{itemize}
+
+\subsection{Side-aware variant}\label{sec:side}
+\code{--side aware} removes the mirror and stream-swap augmentations (stream 0 is always the left ear) and
+adds an \textbf{ear head}: signed band-power lateralization (27 pairs $\times$ 4 bands) $\to$ small GRU,
+concatenated with $z_f$, giving a per-frame logit for ``attend right''. The tracker adds this evidence to
+the matching margin. Recommended configuration: \code{conv} time branch + \code{fs} switch branch.
+
+\subsection{Training}
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}lXl@{}}
+\toprule
+Stage & What is trained, with which loss & Model selection (val) \\
+\midrule
+0 & time branch + forecast head; 3 scalp patches of 5 electrodes zeroed, forecast the next 0.125\,s of all 62 channels & forecast MSE \\
+1 & time branch, speech tower, matcher (+ ear head if side-aware); InfoNCE on 2\,s/4\,s windows, attended vs.\ unattended talker and both talkers $\ge 4$\,s away; $+0.1\times$ forecast & balanced 2\,s matching \\
+2 & switch branch, hazard, tracker (time branch frozen); gate BCE $+0.5\times$ switch BCE $+0.5\times$ hazard BCE $+0.05\times$ smoothness & balanced gate accuracy \\
+3 & fusion probe only (encoder frozen); MSE to the attended talker's log-Mel & balanced probe accuracy \\
+\bottomrule
+\end{tabularx}
+\end{center}
+AdamW, learning rate $10^{-3}$ (halved on plateau), 200 steps per epoch, weight decay $10^{-4}$, gradient clip 1.
+
+\subsection{Size and checkpoints}
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Configuration & Encoder & Speech tower & Whole system \\
+\midrule
+\code{conv} + \code{fs}, side-aware & 138\,k & 43\,k & 496\,k \\
+\code{attn} + \code{spec} & 157\,k & 43\,k & 515\,k \\
+\code{attn} + \code{fs} & 143\,k & 43\,k & 500\,k \\
+\bottomrule
+\end{tabular}
+\end{center}
+Checkpoints: \code{checkpoints/NODE\_V2/<run>/stage<k>\_\{best,last\}.pt}; available runs include
+\code{conv\_*}, \code{attn\_*}, \code{attn\_nopos\_*} (seeds 0--2, with \code{\_fs}, \code{\_spec},
+\code{\_probe} suffixes for stages 2--3) and the side-aware \code{convside\_s\{0,1,2\}\_fs}.
+The plots in \S\ref{sec:plots} use \code{convside\_s0\_fs/stage2\_best.pt}.
+
+\subsection{Outputs available for the diffusion model}
+\code{Encoder.forward(eeg, subj)} returns, per listen (3840 frames for 60\,s):
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Key & Shape & Meaning \\
+\midrule
+\code{e\_full}, \code{e} & $(T, 64)$ & EEG embedding $e(t)$ (with / without the 2\,s warm-up) \\
+\code{zf} & $(T, 64)$ & fast GRU state \\
+\code{slow} & $(T, 32)$ & slow state (switch branch) \\
+\code{haz\_full}, \code{haz} & $(T)$ & switch hazard logit $h(t)$ \\
+\code{ear} & $(T)$ & attend-right logit (side-aware only) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Measured performance (test, mean of 3 seeds)}
+Accuracies use windows $\ge 2$\,s; ``balanced'' is the mean of attend-left and attend-right.
+
+\begin{center}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+& \multicolumn{2}{c}{Matching (stage 1)} & & \multicolumn{2}{c}{Controls, 2 s} \\
+\cmidrule{2-3}\cmidrule{5-6}
+Time branch & 2 s & 8 s & & mirrored & shuffled \\
+\midrule
+\code{conv} & 54.9 & 59.5 & & 55.4 & 50.6 \\
+\code{attn} & 53.0 & 53.5 & & 52.8 & 50.3 \\
+\code{attn\_nopos} & 51.2 & 52.0 & & 51.0 & 49.8 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{center}\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Encoder (stage 2) & Gate acc. & Attend-right & Sw-F1 & Latency & Hazard AUROC & Oracle SI-SDRi \\
+\midrule
+\code{conv}+\code{fs}, side-blind & 54.7 & 56.2 & 33.4 & 1.89 s & 0.75 & $-0.18$ dB \\
+\code{conv}+\code{fs}, \textbf{side-aware} & \textbf{66.9} & \textbf{66.6} & \textbf{40.4} & \textbf{1.54 s} & n/a & \textbf{+2.32 dB} \\
+\bottomrule
+\end{tabular}
+\end{center}
+The side-aware ear head alone reaches \textbf{72.5\,\%} on 2\,s windows. Its controls point to a real
+lateralized signal: 70.4\,\% on decisions far from key presses, 63.1\,\% with frontal electrodes zeroed
+(a small eye-movement share cannot be excluded; no hEOG was recorded), and a drop to 38.4\,\% on
+mirrored EEG.
+
+\textbf{Fusion probe:} 50.6\,\% with EEG against 50.1\,\% without (shuffled EEG 50.8\,\%). Directly
+cross-attending to $e(t)$ did not carry attention information; the usable signal is in the matching
+margin and the ear head. This matters for how the diffusion model is conditioned (\S\ref{sec:impl}).
+
+%=====================================================================
+\section{Speech encoder: DAC 16 kHz}
+
+\subsection{What it is}
+The Descript Audio Codec (DAC) is a neural audio codec: a convolutional encoder, a residual vector
+quantizer (RVQ) and a convolutional decoder, trained adversarially to reconstruct audio. The 16\,kHz
+model (\code{dac.utils.download(model\_type="16khz")}) is used frozen.
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Sample rate & 16 kHz \\
+Encoder & width 64, strided conv blocks with strides $2,4,5,8$ (hop $= 320$ samples) \\
+Latent & \textbf{1024-d at 50 Hz} (continuous, before quantization) \\
+Quantizer & RVQ, 12 codebooks $\times$ 1024 entries, 8-d codebook projections \\
+Decoder & width 1536, upsampling $8,5,4,2$ \\
+Parameters & encoder 21.5 M, quantizer 0.3 M, decoder 52.3 M \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Usage (as \code{FrozenDAC} in \code{src/switch\_tse/model.py}):
+\begin{verbatim}
+z   = dac.encoder(dac.preprocess(wav[:, None], 16000))   # (B, 1024, T50)
+z_q = dac.quantizer(z, n_q)[0]                            # quantised latent
+y   = dac.decode(z_q)                                     # (B, 1, N)
+\end{verbatim}
+A 60\,s trial gives $60 \times 16000 / 320 = 3000$ latent frames.
+
+\subsection{Reconstruction ceiling}\label{sec:ceiling}
+Whatever the diffusion model generates is decoded by DAC, so DAC's round trip bounds the output
+quality. Measured on the first 10\,s of \code{mix\_005} (SI-SDR at 16\,kHz, after removing the decoder's
+group delay of 8 samples, \code{docs/make\_figs.py}):
+
+\begin{center}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Signal & continuous $z$ & 9 codebooks & 12 codebooks \\
+\midrule
+left talker & 2.7 dB & 5.3 dB & 8.5 dB \\
+right talker & 3.6 dB & 6.4 dB & 8.8 dB \\
+mixture & 2.8 dB & 4.7 dB & 8.0 dB \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Three practical points:
+\begin{itemize}
+\item \textbf{The decoder delay must be compensated}; without it SI-SDR is about $-7$\,dB
+  (\code{FrozenDAC.\_calibrate} does this).
+\item \textbf{Decode quantized latents.} The continuous latent decodes worse than the quantized one,
+  because the decoder was trained on quantized inputs. A diffusion model on the continuous latent should
+  pass its output through the quantizer before decoding, or generate in the quantized space.
+\item \textbf{The ceiling is modest} (8--9\,dB SI-SDR with all 12 codebooks; \code{neurocodec} reports
+  6.25\,dB for the clean talker with 9 codebooks). DiffSpEx on the complex STFT has no codec and reaches
+  14.3\,dB on 2\,s test windows when told the correct talker.
+\end{itemize}
+
+\subsection{Alternatives in the repository}
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}lXl@{}}
+\toprule
+Folder & Representation the generator works on & Decoder \\
+\midrule
+\code{diffusion} (DiffSpEx) & complex STFT, 8 kHz & iSTFT (exact) \\
+\code{flowtse} & 100-band log-Mel, 24 kHz, hop 256 & Vocos (frozen) \\
+\code{neurocodec}, \code{switch\_tse} & DAC latent, 1024-d, 50 Hz & DAC (frozen) \\
+\bottomrule
+\end{tabularx}
+\end{center}
+Other speech encoders in the repository serve different roles: \textbf{ECAPA-TDNN} (192-d speaker
+embedding, \code{diffusion}, \code{switch\_tse}) says \emph{which} talker; \textbf{wav2vec 2.0 XLSR-53}
+(\code{Encoder\_NODE/speech\_w2v.py}, \code{sgad}, \code{saasdnet}) and the NODE\_V2 speech tower are
+speech features for EEG matching.
+
+%=====================================================================
+\section{Bringing both latents to one rate}
+$e(t)$ is at 64\,Hz and $z_{mix}$ at 50\,Hz, a ratio of 32:25, so a plain strided convolution cannot map one
+onto the other. \code{src/eeg\_diffusion/resample.py} implements a learned, causal resampler:
+\begin{enumerate}
+\item causal residual conv blocks at 64\,Hz (dilations 1, 2; per-frame LayerNorm);
+\item a \textbf{fractional-stride causal convolution}: output frame $m$ reads the $K = 8$ input frames ending
+  at $n(m) = \lfloor (m+1)\cdot 64/50 \rfloor - 1$, the last EEG frame complete by the end of audio frame
+  $m$; a learned phase embedding (25 phases) accounts for the varying sub-frame offset;
+\item causal residual conv blocks at 50\,Hz and a $1\times1$ projection (default 256 channels).
+\end{enumerate}
+The self-test checks that 3840 frames map to 3000, that output frame $m$ is unchanged when EEG after
+frame $m$ changes, and that all 505\,k parameters receive gradients. NODE\_V2's warm-up of 2\,s
+corresponds to DAC frame 100 (\code{audio\_offset(2.0)}). The resampler is trained jointly with the
+diffusion model.
+
+%=====================================================================
+\section{The two latents for one listen}\label{sec:plots}
+Subject S1, test trial 7 (\code{mix\_005}, left talker male), NODE\_V2 \code{convside\_s0\_fs}, produced
+by \code{src/eeg\_diffusion/plot\_latents.py}.
+
+\begin{figure}[h!]
+\centering
+\includegraphics[width=\linewidth]{latents_full.png}
+\caption{Whole trial. Top: both talkers and the mixture, shading = attended ear (blue left, red right).
+Then the DAC latent of the mixture and $e(t)$ (z-scored per channel), their first three principal
+components (with the hazard and the ear head's $P(\text{right})$), and PCA scatter plots coloured by
+attended ear.}
+\label{fig:full}
+\end{figure}
+
+\begin{figure}[h!]
+\centering
+\includegraphics[width=0.9\linewidth]{zoom.png}
+\caption{Six seconds around an attention switch (dashed). The DAC latent changes at the 50\,Hz speech
+rate; $e(t)$ changes more slowly.}
+\label{fig:zoom}
+\end{figure}
+
+\textbf{Observations.}
+\begin{itemize}
+\item The ear head follows the attended ear on this trial: $P(\text{right}) \approx 0.1$--$0.2$ in the left
+  blocks and $0.7$--$0.8$ around 30--38\,s.
+\item In the PCA scatter of $e(t)$ the two attention states overlap, as do those of the mixture latent.
+  Consistent with the fusion probe, the raw $e(t)$ does not separate left from right; the ear head and the
+  matching margin do.
+\item The hazard $h(t)$ is fairly flat on this trial and does not peak at the switches.
+\item The first principal component of the DAC latent follows the speech envelope (dips in pauses).
+\end{itemize}
+
+%=====================================================================
+\section{Implications for the diffusion model}\label{sec:impl}
+\begin{enumerate}
+\item \textbf{Condition on more than $e(t)$.} Give the diffusion model the resampled $e(t)$
+  \emph{together with} the ear-head output and the hazard (or the tracker gate), since only these carry
+  attention information measurably. A useful upper bound is the same model conditioned on the true
+  attended talker's ECAPA embedding.
+\item \textbf{Target space.} With DAC, generate the latent of the attended talker and decode through the
+  quantizer (12 codebooks); expect at most about 8--9\,dB SI-SDR. If that ceiling is too low, the STFT
+  (DiffSpEx) or Mel + Vocos (FlowTSE) spaces avoid it.
+\item \textbf{Causality.} Both NODE\_V2 and the resampler are causal; the DAC encoder is convolutional with
+  a short receptive field, so a streaming system is possible if the generator is also causal.
+\item \textbf{Storage.} Per listen, $e(t)$ in float16 is about 0.5\,MB; per stimulus, the DAC latent of a
+  60\,s mixture in float16 is about 6\,MB. All 60 stimuli and 1080 listens fit in about 1\,GB.
+\end{enumerate}
+
+%=====================================================================
+\section{Files}
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+\code{src/NODE\_V2/} & EEG encoder: \code{model.py}, \code{train.py}, \code{evaluate.py}, \code{README.md};
+  results in \code{results/NODE\_V2/comparison.md} \\
+\code{src/switch\_tse/model.py} & \code{FrozenDAC} (encode, quantize, delay-corrected decode) \\
+\code{src/eeg\_diffusion/resample.py} & 64\,$\to$\,50\,Hz causal resampler \\
+\code{src/eeg\_diffusion/plot\_latents.py} & latent plots per listen (\code{--save} writes the latents) \\
+\code{src/eeg\_diffusion/docs/} & this document, \code{make\_figs.py}, \code{dac\_roundtrip.json} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\end{document}

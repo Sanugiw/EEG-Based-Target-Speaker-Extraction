@@ -1,0 +1,375 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc}
+\newcommand{\code}[1]{\texttt{#1}}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\sloppy
+
+\title{EEG-conditioned latent diffusion for dynamic target speaker extraction\\[2pt]
+\large Final architecture of the SoloSpeech-style extractor on AASD}
+\author{AASD project, branch \code{Imesh}, \code{src/eeg\_diffusion/solospeech/}}
+\date{8 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We adapt the target extractor of SoloSpeech (a latent diffusion transformer, ``uDiT'') to auditory attention
+switching. From a single-channel mixture of two talkers and the listener's EEG, the model directly generates the
+DAC latent of the talker the listener attends to at every moment, including across attention switches. Both
+pretrained encoders are frozen: the side-aware NODE\_V2 EEG encoder and the DAC 16\,kHz codec. Only a causal EEG
+resampler, a conditioning projection and a reduced uDiT (13.8\,M parameters) are trained. This document specifies
+the architecture, the temporal alignment, the diffusion process, the training and evaluation protocol, the
+deviations from SoloSpeech and the checks run so far. \textbf{Training is queued; no extraction results exist yet.}
+\end{abstract}
+
+\tableofcontents
+
+%=====================================================================
+\section{Task}
+\begin{itemize}
+\item \textbf{Data:} 18 subjects hear 60\,s dichotic two-talker stimuli and switch attention between ears
+  several times per trial (5.3 switches per listen on average). EEG has 62 channels at 128\,Hz. Marker 179 means
+  attention moves to the left talker (channel 0), 184 to the right talker (channel 1).
+\item \textbf{Input:} mixture $m = s_L + s_R$ (16\,kHz, no rescaling) and the EEG of the same listen.
+\item \textbf{Output:} the attended waveform $s_A(n) = s_{L}(n)$ if $\ell(n)=0$, else $s_R(n)$, where $\ell(n)$ is
+  the attention label of sample $n$. The target changes talker within a window when attention switches.
+\item \textbf{Generative, not separate-then-select:} the model produces only the attended talker; it never
+  estimates both talkers.
+\item \textbf{Split} (by StimList TrialID, shared with all TSE folders): validation 3, 11, 19, 27, 35, 43, 51, 59;
+  test 7, 15, 23, 31, 39, 47, 55, 61; train = the rest. 792 / 144 / 144 listens. The same subjects appear in
+  every split, so this is \emph{not} a subject-independent evaluation.
+\end{itemize}
+
+%=====================================================================
+\section{Overview}
+
+\begin{center}
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[node distance=5mm and 7mm, >=Stealth,
+  box/.style={draw, rounded corners, align=center, minimum height=9mm, font=\small},
+  frz/.style={box, fill=blue!8}, trn/.style={box, fill=orange!12}, lat/.style={draw, fill=gray!10, align=center, font=\small}]
+\node[box] (eeg) {EEG\\62 ch, 128 Hz};
+\node[frz, right=of eeg] (node) {NODE\_V2\\conv + fs, side-aware\\\textbf{frozen}};
+\node[lat, right=of node] (feat) {$e(t)$ 64-d, ear, hazard\\64 Hz, whole trial};
+\node[trn, right=of feat] (cond) {Conditioner\\resampler $64\!\to\!50$ Hz\\+ projection};
+\node[lat, right=of cond] (c) {$C$\\$(T, 256)$};
+\node[box, below=16mm of eeg] (mix) {mixture\\$s_L + s_R$};
+\node[frz, right=of mix] (enc) {DAC encoder\\\textbf{frozen}};
+\node[lat, right=of enc] (zm) {$z_{mix}$\\$(1024, T)$, 50 Hz};
+\node[lat, below=4mm of zm] (xt) {$x_t$ noisy target\\$(1024, T)$};
+\node[trn, right=24mm of zm, minimum height=26mm, minimum width=22mm] (udit) {uDiT\\8 blocks\\$v$-prediction};
+\node[box, right=of udit] (ddim) {DDIM\\20 steps};
+\node[frz, right=of ddim] (rvq) {RVQ (12)\\+ DAC decoder\\\textbf{frozen}};
+\node[box, right=of rvq] (out) {attended\\talker};
+\draw[->] (eeg) -- (node); \draw[->] (node) -- (feat); \draw[->] (feat) -- (cond); \draw[->] (cond) -- (c);
+\draw[->] (c.south) |- node[pos=0.25, right, font=\scriptsize]{cross-attention K, V} (udit.north);
+\draw[->] (mix) -- (enc); \draw[->] (enc) -- (zm);
+\draw[->] (zm.east) -- (udit.west |- zm.east);
+\draw[->] (xt.east) -- (udit.west |- xt.east);
+\draw[->] (udit) -- (ddim); \draw[->] (ddim) -- node[above, font=\scriptsize]{$\hat z_A$} (rvq); \draw[->] (rvq) -- (out);
+\end{tikzpicture}}
+\end{center}
+
+Blue blocks are pretrained and frozen; orange blocks are trained. $T = 200$ latent frames for a 4\,s window.
+
+%=====================================================================
+\section{Frozen encoders}
+
+\subsection{EEG: NODE\_V2}
+\begin{itemize}
+\item \textbf{Checkpoint:} \code{checkpoints/NODE\_V2/convside\_s0\_fs/stage2\_best.pt}, verified at load time
+  to be time branch \code{conv}, switch branch \code{fs}, side \code{aware}, stage 2. Its SHA-256 and a fingerprint
+  of all encoder parameters are stored with the feature cache and in every training checkpoint.
+\item \textbf{Input:} the preprocessed EEG of \code{cache/Encoder\_NODE} (band-pass 0.5--32\,Hz, per-trial z-score,
+  per-subject Euclidean alignment), then NODE\_V2's learned subject adapter.
+\item \textbf{Run once per whole trial} from $t=0$, so the recurrent states carry real context into every training
+  window; they are never reset per window. 138.7\,k parameters, all frozen and in evaluation mode.
+\item \textbf{Features used} (64\,Hz, cached as float16 in \code{eeg\_feats.npy}, shape $1080\times3840\times66$):
+  \begin{itemize}
+  \item $e(t) \in \mathbb{R}^{64}$, the EEG embedding;
+  \item the ear-head logit (attend right);
+  \item the switch-hazard logit.
+  \end{itemize}
+  The fast state $z_f$ and slow state are extracted by the same code but not cached, because the conditioning
+  does not use them.
+\end{itemize}
+
+\textbf{Leakage audit.} The Euclidean-alignment reference covariance uses training trials only; the band-pass and
+z-score are per trial; NODE\_V2 (subject adapters included) was trained on training listens with checkpoint
+selection on validation listens. No test-trial information enters the features.
+
+\subsection{Speech: DAC 16 kHz}
+\begin{itemize}
+\item Descript Audio Codec, 16\,kHz model, via \code{switch\_tse}'s \code{FrozenDAC} (encoder, decoder-delay
+  calibration, aligned decode), extended to all \textbf{12} RVQ codebooks. 74.2\,M parameters, all frozen,
+  fingerprinted every epoch.
+\item Hop 320 samples, so the latent is \textbf{1024-d at 50\,Hz}: 200 frames per 4\,s window, 3000 per trial.
+\item The model works on the \emph{continuous} (pre-quantization) latent. At inference the generated latent goes
+  through the pretrained RVQ (12 codebooks) and the decoder; the 8-sample decoder delay is removed.
+\item Latents are computed on the GPU on the fly: mixture and attended target for every training window.
+\end{itemize}
+
+%=====================================================================
+\section{Temporal alignment}
+
+\begin{center}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Stream & Rate & 4 s window & 0.5 s grid step \\
+\midrule
+Audio & 16\,000 Hz & 64\,000 samples & 8\,000 \\
+EEG (raw) & 128 Hz & 512 samples & 64 \\
+NODE\_V2 features & 64 Hz & 256 frames & 32 \\
+DAC latent & 50 Hz & 200 frames & 25 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item \textbf{Window starts lie on a 0.5\,s grid}, an integer step in every stream, so all streams line up exactly
+  and the resampler's 25-phase pattern is the same as in a whole trial.
+\item \textbf{Valid windows} start at $\ge 2$\,s (the NODE\_V2 warm-up, DAC frame 100) and contain only labelled
+  samples (after the first marker; the lead-in is dropped as in NODE\_V2, flowtse and saasdnet).
+\item \textbf{EEG context:} the features are cut from 1\,s before the window (64 extra frames) so the causal
+  resampler has history; its first 50 output frames are discarded.
+\item \textbf{Labels:} audio sample $n$ takes the label of EEG sample $\lfloor 128\,n / 16000 \rfloor$; DAC frame
+  $m$ takes the label of its last audio sample.
+\end{itemize}
+
+\textbf{Attended target.} The target waveform switches talker sample-exactly at the marker and is then encoded by
+DAC. Switching between separately encoded left and right latents is not equivalent: on 24 validation windows that
+contain a switch, the two latents differ by 8.4\,\% (relative norm), and decoding them gives 9.02\,dB SI-SDR
+against 9.31\,dB for the encoded switched waveform.
+
+%=====================================================================
+\section{Conditioning}
+
+\begin{enumerate}
+\item \textbf{Causal resampler} (\code{src/eeg\_diffusion/resample.py}), trainable, 505\,k parameters:
+  $e(t)$ $(64 \times 320) \to (256 \times 250)$, 64\,Hz $\to$ 50\,Hz.
+  \begin{itemize}
+  \item two causal residual conv blocks at 64\,Hz;
+  \item a fractional-stride causal convolution: output frame $m$ reads the 8 EEG frames ending at
+    $n(m) = \lfloor (m+1)\cdot 64/50 \rfloor - 1$, plus a learned phase embedding (25 phases);
+  \item two causal conv blocks at 50\,Hz and a projection to 256 dimensions.
+  \end{itemize}
+\item \textbf{Probabilities} $p_{ear} = \sigma(\text{ear logit})$ and $p_{haz} = \sigma(\text{hazard logit})$ are
+  moved to 50\,Hz causally: frame $m$ takes NODE\_V2 frame $n(m)$.
+\item \textbf{Projection:} $[\,\text{resampled } e;\ p_{ear};\ p_{haz}\,] \in \mathbb{R}^{258}$ $\to$
+  Linear--SiLU--Linear $\to$ condition tokens $C \in \mathbb{R}^{T\times256}$.
+\end{enumerate}
+
+Conditioning variants (each trained as its own model):
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}llX@{}}
+\toprule
+\code{cond} & Run & Condition tokens \\
+\midrule
+\code{none} & \code{noeeg} & one learned null token repeated (no EEG) \\
+\code{e} & \code{eeg\_e} & resampled $e(t)$ \\
+\code{e\_ear} & \code{eeg\_e\_ear} & $+\,p_{ear}$ \\
+\code{e\_ear\_haz} & \code{proposed} & $+\,p_{ear} + p_{haz}$ \\
+\code{oracle} & \code{oracle\_ecapa} & ECAPA embedding (192-d) of the truly attended talker per frame, taken from
+  3\,s outside the window. Uses ground-truth labels: a non-deployable diagnostic upper reference. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+%=====================================================================
+\section{uDiT}
+
+\subsection{Input and output}
+\begin{itemize}
+\item Latents are standardised per channel with training-set statistics (1024 training windows), separately for
+  mixtures and targets; statistics are saved with every checkpoint and inverted before quantization.
+\item Input: $[\,x_t;\ z_{mix}\,]$ along the feature axis, $(T, 2048) \to$ Linear $\to (T, 256)$. The mixture is
+  never noised.
+\item Output: Linear $(256 \to 1024)$, the predicted velocity $\hat v$ (zero-initialised).
+\item Timestep: sinusoidal embedding (256) $\to$ Linear--SiLU--Linear.
+\end{itemize}
+
+\subsection{Block}
+\begin{center}
+\begin{tikzpicture}[node distance=3.5mm, >=Stealth,
+  b/.style={draw, rounded corners, minimum width=62mm, minimum height=7mm, align=center, font=\small}]
+\node[b] (sa) {AdaLN$(t)$ $\to$ multi-head self-attention (8 heads, RoPE) $\to$ gate};
+\node[b, below=of sa] (ca) {LayerNorm $\to$ multi-head cross-attention to $C$ (RoPE on Q, K)};
+\node[b, below=of ca] (ff) {AdaLN$(t)$ $\to$ MLP 256--1024--256 (SiLU) $\to$ gate};
+\draw[<-] (sa.north) -- ++(0,4mm) node[above, font=\small]{$h$ (+ long skip: concat, Linear $512\to256$, deep blocks only)};
+\draw[->] (sa) -- (ca); \draw[->] (ca) -- (ff); \draw[->] (ff.south) -- ++(0,-4mm) node[below, font=\small]{$h'$};
+\end{tikzpicture}
+\end{center}
+\begin{itemize}
+\item Every sub-layer is residual; dropout 0.1.
+\item AdaLN is adaLN-Zero: shift, scale and gate come from the timestep embedding, with the gates initialised at
+  zero, so each block starts as the identity.
+\item Cross-attention uses the audio tokens as queries and the EEG condition tokens as keys and values. Both lie on
+  the same 50\,Hz grid, so RoPE on both gives the attention a relative time reference.
+\end{itemize}
+
+\subsection{Long skip connections}
+8 blocks: 4 shallow and 4 deep. The output of shallow block $i$ is concatenated to the input of deep block
+$7-i$ and projected back to 256 dimensions (U-ViT style). A final AdaLN and the output projection follow.
+
+\subsection{Size}
+\begin{center}
+\begin{tabular}{@{}lr@{}}
+\toprule
+uDiT & 13\,153\,536 \\
+Conditioner (resampler + projection) & 637\,312 \\
+\textbf{Trainable} & \textbf{13\,790\,848} \\
+Frozen DAC & 74\,175\,906 \\
+Frozen NODE\_V2 encoder & 138\,697 \\
+Total & 88\,105\,451 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%=====================================================================
+\section{Diffusion}
+
+Variance-preserving diffusion on the standardised target latent $x_0$, $T_{d} = 1000$ steps.
+\begin{itemize}
+\item \textbf{Schedule:} squaredcos\_cap\_v2 betas, rescaled to zero terminal SNR (Lin et al.): $\sqrt{\bar\alpha}$
+  is shifted and scaled so that $\bar\alpha_{T_d} = 0$ while $\bar\alpha_1$ is kept.
+\item \textbf{Forward process and target:}
+\[ x_t = \sqrt{\bar\alpha_t}\,x_0 + \sqrt{1-\bar\alpha_t}\,\epsilon, \qquad
+   v_t = \sqrt{\bar\alpha_t}\,\epsilon - \sqrt{1-\bar\alpha_t}\,x_0, \qquad \epsilon \sim \mathcal{N}(0, I). \]
+\item \textbf{Loss:} $\mathcal{L} = \lVert \hat v_\theta(x_t, z_{mix}, t, C) - v_t \rVert^2$, $t$ uniform.
+\item \textbf{Sampling:} DDIM ($\eta = 0$), trailing timestep spacing (20 steps: $t = 999, 949, \dots, 49$), final
+  $\bar\alpha = 1$, no clipping. Start from $x_{T_d} \sim \mathcal{N}(0, I)$. Each step:
+\[ \hat x_0 = \sqrt{\bar\alpha_t}\,x_t - \sqrt{1-\bar\alpha_t}\,\hat v, \quad
+   \hat\epsilon = \sqrt{1-\bar\alpha_t}\,x_t + \sqrt{\bar\alpha_t}\,\hat v, \quad
+   x_{t'} = \sqrt{\bar\alpha_{t'}}\,\hat x_0 + \sqrt{1-\bar\alpha_{t'}}\,\hat\epsilon. \]
+\item Implemented in \code{diffusion.py} (diffusers is not installed) and checked numerically (\S\ref{sec:checks}).
+  10, 20 and 50 steps are to be compared on validation data.
+\end{itemize}
+
+%=====================================================================
+\section{Training}
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Windows & 4\,s; 50\,\% contain an attention switch, 50\,\% stable; random gain $\pm6$\,dB on mixture and target \\
+Batch & effective 32: the largest micro-batch that fits the free GPU memory (up to 32), with gradient accumulation \\
+Optimiser & AdamW, lr $10^{-4}$, weight decay $10^{-4}$, gradient clip 1.0 \\
+Schedule & 1000 warm-up steps, cosine decay; 200 epochs $\times$ 360 steps \\
+Precision & bf16 autocast (DAC in fp32) \\
+EMA & decay 0.999; EMA weights are used for validation and inference \\
+Validation & velocity loss on 256 fixed validation windows every epoch; SI-SDRi of sampled outputs (20 DDIM steps)
+  on 96 fixed windows every 2 epochs \\
+Selection & best validation SI-SDRi (\code{best\_sisdr.pt}); early stopping after 25 epochs without improvement \\
+Seed & 42 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\textbf{Checkpoints} in \code{checkpoints/eeg\_diffusion/solospeech/<run>/}:
+\begin{itemize}
+\item \code{last.pt}, every epoch, saved atomically. Contains the model and EMA weights, optimiser, LR scheduler,
+  epoch and step, best metrics, RNG states, configuration, latent statistics, split and the frozen-model
+  identifiers.
+\item \code{best\_sisdr.pt}, \code{best\_val\_loss.pt} and \code{epoch\_NNNN.pt} (every 10 epochs, newest 2 kept
+  because of disk space): EMA weights.
+\item \code{config.yaml}, \code{latent\_stats.pt}, \code{training\_history.csv}, \code{environment.txt}.
+\end{itemize}
+Resume: \code{python -m src.eeg\_diffusion.solospeech.train --run\_id proposed --resume auto} (or a checkpoint path).
+
+%=====================================================================
+\section{Evaluation plan}
+Whole test listens in 4\,s windows every 2\,s, overlap-added, scored at 16\,kHz from the first labelled sample after
+the 2\,s warm-up against the dynamically attended talker (no permutation invariance).
+\begin{itemize}
+\item \textbf{Primary:} SI-SDR, SI-SDRi, SDR, SDRi. The improvement is measured against the mixture on the same
+  samples and the same reference.
+\item \textbf{Secondary:} SI-SNR, PESQ-WB, STOI, ESTOI, DNSMOS, ECAPA similarity on stable segments; attended-talker
+  selection accuracy on 2\,s stable windows with both talkers active (correct when the output is closer, by SI-SDR,
+  to the attended talker).
+\item \textbf{Switching:} the talker decoded from the output every 0.25\,s (causal 2\,s SI-SDR comparison, 1\,s
+  median filter). A true switch counts as detected if a decoded switch to the new talker follows within 5\,s. From
+  this: Sw-F1, latency and SI-SDR around switches. Reported separately from NODE\_V2's own ear-head switches.
+\item \textbf{Statistics:} mean, median, standard deviation; 95\,\% confidence intervals by resampling subjects
+  (cluster bootstrap), not windows.
+\item \textbf{Baselines and controls:} unprocessed mixture; DAC round trip of the clean attended talker; the
+  no-EEG, $e$-only and $e$+ear models; the proposed model with shuffled EEG (another stimulus, same subject), zero
+  EEG features, and EEG of another subject who heard the same stimulus with a different attention trajectory; the
+  oracle ECAPA model.
+\end{itemize}
+
+\textbf{Known ambiguity.} $p_{ear}$ says ``left'' or ``right'', but a mono mixture has no left or right: the model
+can only tie it to a voice through priors. The left talker is louder in 49 of 60 stimuli, and each stimulus set
+fixes which gender is on which side. Results will therefore be reported separately for attend-left and attend-right.
+A model that reaches high SI-SDRi only on attend-left would be generating the louder talker, not following the EEG.
+
+\textbf{Causality.} NODE\_V2, the resampler and the probability alignment are causal. The full system is not:
+self- and cross-attention see the whole 4\,s window, DAC has a receptive field, and sampling is iterative. The
+latency will be measured, not assumed.
+
+%=====================================================================
+\section{Deviations from the SoloSpeech target extractor}
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}lXX@{}}
+\toprule
+Aspect & SoloSpeech & Here \\
+\midrule
+Cue & enrollment speech latents through a 12-layer condition transformer & EEG features through a causal resampler and an MLP (no condition transformer) \\
+Latent space & T-F VAE, 128-d at 50 Hz & frozen DAC, 1024-d at 50 Hz; decoded after RVQ \\
+uDiT size & 768 hidden, 12 heads, 12 layers, $\sim$200 M parameters & 256 hidden, 8 heads, 8 layers, FFN 1024, 13.2 M \\
+Long skips & merge not specified & concatenation + linear, U-ViT style \\
+Schedule & linear-type, $\beta$ 8.5e-4 to 1.2e-2 & squaredcos\_cap\_v2 (both zero terminal SNR, $v$-prediction) \\
+Sampling & 50 steps, 8 candidates ranked by speaker similarity & DDIM 20 steps (10 / 50 compared), one sample \\
+Target & a fixed speaker & the attended speaker, which changes within a window \\
+Training & batch 32, 200 epochs, random 3 s to full-length crops & effective batch 32, 200 epochs, fixed 4 s windows \\
+Corrector & post-processing corrector & none \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+%=====================================================================
+\section{Checks run so far}\label{sec:checks}
+All measured; \code{tests/test\_core.py}, \code{cache\_latents.py} (\code{dac\_check.json}) and the smoke run.
+\begin{itemize}
+\item \textbf{DAC round trip} (validation stimuli, first 20\,s, SI-SDR, delay 8 samples removed):
+\begin{center}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+& left talker & right talker & mixture \\
+\midrule
+12 codebooks & 9.63 dB & 9.48 dB & 8.82 dB \\
+continuous latent & 1.92 dB & 3.10 dB & 1.80 dB \\
+\bottomrule
+\end{tabular}
+\end{center}
+  So the output must be quantized before decoding, and DAC limits quality to about 9--10\,dB SI-SDR. This is a
+  bottleneck to keep in mind, not a strict upper bound.
+\item \textbf{Scheduler:} $\bar\alpha_{T_d} = 0$ exactly; the $x_0$, $\epsilon$, $v$ identities hold; DDIM with
+  the exact velocity returns $x_0$ for 10, 20 and 50 steps.
+\item \textbf{Conditioner:} shapes $(B, 320, 66) \to (B, 200, 256)$; outputs do not change when later EEG
+  changes (causal).
+\item \textbf{Gradients} reach all 206 trainable tensors.
+\item \textbf{NODE\_V2:} frozen, in evaluation mode, matches its own forward pass and the cached features;
+  parameter fingerprint unchanged.
+\item \textbf{Checkpoints:} a smoke run stopped after epoch 2 and resumed at epoch 3, step 12, with the training
+  history continued.
+\item \textbf{Learnability:} on 8 fixed training windows the training loss fell from 0.99 to 0.66 in 200 steps.
+  The SI-SDR of that run was measured on EMA weights that had barely moved, so it says nothing; the queued
+  overfit run scores the raw weights.
+\end{itemize}
+
+%=====================================================================
+\section{Status}
+The overfit check and the five training runs (\code{proposed}, \code{noeeg}, \code{eeg\_e},
+\code{eeg\_e\_ear}, \code{oracle\_ecapa}) are queued in tmux (\code{run\_all.sh}). They start when the running
+\code{switch\_tse} training ends, to keep one training job on the GPU. The evaluation, inference and plotting
+scripts are still to be written. \textbf{No extraction results exist yet}; this document will be extended with
+them.
+
+\end{document}

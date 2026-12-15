@@ -1,0 +1,500 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.1cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc,backgrounds}
+\captionsetup{font=small,labelfont=bf}
+\newcommand{\code}[1]{\texttt{#1}}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\sloppy
+
+% ---------------------------------------------------------------- change-type colours and badges
+\definecolor{cSame}{HTML}{E6E6E6}
+\definecolor{cMod}{HTML}{FCE3B0}
+\definecolor{cRep}{HTML}{F8C9C0}
+\definecolor{cNew}{HTML}{C9E0FA}
+\definecolor{cRem}{HTML}{FFFFFF}
+\definecolor{cModD}{HTML}{B77800}
+\definecolor{cRepD}{HTML}{C0392B}
+\definecolor{cNewD}{HTML}{1F6FC5}
+\definecolor{cSameD}{HTML}{555555}
+\newcommand{\badge}[2]{\setlength{\fboxsep}{1.5pt}\colorbox{#1}{\scriptsize\sffamily\bfseries\strut #2}}
+\newcommand{\SAME}{\badge{cSame}{SAME}}
+\newcommand{\MOD}{\badge{cMod}{MODIFIED}}
+\newcommand{\REP}{\badge{cRep}{REPLACED}}
+\newcommand{\NEW}{\badge{cNew}{NEW}}
+\newcommand{\REM}{\badge{cSame}{\color{cRepD}REMOVED}}
+
+\title{EEG-conditioned SoloSpeech for attention-switching target speaker extraction\\[3pt]
+\large Paper architecture, our changes and why, and all results so far}
+\author{AASD project \textperiodcentered{} branch \code{Imesh} \textperiodcentered{} \code{src/eeg\_diffusion/solospeech/}}
+\date{11 December 2026}
+
+\pagestyle{plain}
+\begin{document}
+\maketitle
+
+\begin{abstract}
+SoloSpeech (Wang et al., arXiv 2505.19314) extracts a target speaker from a mixture, guided by a clean
+\emph{cue utterance} of that speaker, with a cascade of a T-F VAE compressor, a latent diffusion target extractor
+(uDiT) and a corrector. We adapt its target extractor to the AASD dataset, where the target is the talker the
+listener \emph{attends to}, which changes during a trial, and the only guide is the listener's \emph{EEG}. The cue
+path is replaced by a frozen EEG encoder (NODE\_V2) and a causal resampler; the VAE by the frozen DAC codec; the
+uDiT is reduced to 13.8\,M trainable parameters; the corrector is not used. Section~\ref{sec:paper} summarises the
+paper, Section~\ref{sec:ours} shows every change with its reason, and Section~\ref{sec:results} reports every
+metric and plot obtained. \textbf{Main result (validation):} the complete model picks the attended talker in
+72.9\,\% of 4\,s windows (no EEG: 52\,\%), but its output is still below the mixture
+($-3.08$\,dB SI-SDR, $-3.72$\,dB SI-SDRi). On training windows it picks the right talker 91\,\% of the time
+but still only reaches about 0\,dB SI-SDR. No test-set numbers exist yet.
+\end{abstract}
+
+\setcounter{tocdepth}{1}
+\tableofcontents
+
+%=====================================================================
+\section{Task and data}
+\begin{itemize}
+\item \textbf{Data (AASD):} 18 subjects hear 60\,s dichotic two-talker stimuli and switch attention between ears
+  several times per trial. EEG: 62 channels at 128\,Hz. Markers 179 / 184: attention moves to the left / right
+  talker (audio channel 0 / 1).
+\item \textbf{Input:} the mono mixture $x_m = s_L + s_R$ (16\,kHz) and the EEG of the same listen.
+\item \textbf{Target:} the attended waveform $y(n) = s_L(n)$ if attention at sample $n$ is left, else $s_R(n)$.
+  It changes talker inside a window when attention switches.
+\item \textbf{Split} by StimList TrialID (as every TSE folder): validation 3, 11, \dots, 59; test 7, 15, \dots, 61;
+  train the other stimuli. 792 / 144 / 144 listens. The same subjects appear in every split.
+\end{itemize}
+
+%=====================================================================
+\section{The SoloSpeech paper architecture}\label{sec:paper}
+
+\begin{center}
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[>=Stealth,
+  box/.style={draw, rounded corners, align=center, minimum height=11mm, minimum width=24mm, font=\small, fill=cSame},
+  sig/.style={align=center, font=\small}, lab/.style={font=\scriptsize, fill=white, inner sep=1pt}]
+\node[sig] (xm) at (0, 1.2) {mixture\\speech $x_m$};
+\node[sig] (xc) at (0,-1.2) {cue\\speech $x_c$};
+\node[box] (cm) at (3, 1.2) {Compressor\\(T-F VAE enc.)};
+\node[box] (cc) at (3,-1.2) {Compressor\\(T-F VAE enc.)};
+\node[box, fill=green!12, minimum height=16mm, minimum width=30mm] (te) at (7.6, 0) {Target extractor\\uDiT + condition\\transformer};
+\node[box] (dec) at (11.6, 0) {Decompressor\\(VAE decoder)};
+\node[box, fill=yellow!25] (cor) at (15.2, 0) {Corrector\\(one-step T-F)};
+\node[sig] (y) at (18, 0) {target\\speech $\hat y$};
+\draw[->] (xm) -- (cm); \draw[->] (xc) -- (cc);
+\draw[->] (cm.east) -- node[lab, above]{$z_m$} (te.west |- 0,0.45);
+\draw[->] (cc.east) -- node[lab, below]{$z_c$} (te.west |- 0,-0.45);
+\draw[->] (te) -- node[lab, above]{$z_y$} (dec);
+\draw[->] (dec) -- node[lab, above]{$x_r$} (cor);
+\draw[->] (cor) -- (y);
+\draw[->, gray] (xm.north) -- ++(0,0.5) -| node[pos=0.25, above, font=\scriptsize]{$x_m$ also goes to the corrector} (cor.north);
+\end{tikzpicture}}
+\end{center}
+
+\subsection{Compressor and decompressor: a T-F domain VAE}
+\begin{itemize}
+\item \textbf{STFT} (window 640, hop 320 at 16\,kHz, so 50\,Hz): $S = \text{STFT}(x)$, real and imaginary parts
+  stacked as 2 channels.
+\item \textbf{Conv2D + gLN} (3$\times$3, 128 channels): \[ H_0 = \text{gLN}(\text{Conv2D}(S)), \qquad \text{gLN}(H) = \gamma \odot \frac{H - \mu_H}{\sqrt{\sigma_H^2+\epsilon}} + \beta . \]
+\item \textbf{3 TF-GridNet blocks}: intra-frame BLSTM over frequency, sub-band BLSTM over time, full-band
+  self-attention over frames, each residual.
+\item \textbf{Reshape + Conv1D} $\to [\mu_x; \log\sigma_x] \in \mathbb{R}^{2D \times L}$, $D=128$;
+  sampling $z = \mu_x + \sigma_x \odot \epsilon$.
+\item \textbf{Decoder}: mirror of the encoder, Deconv2D, iSTFT. 49.3\,M parameters.
+\item \textbf{Loss}: $\mathcal{L}_{VAE} = 1.0\,\mathcal{L}_{\text{MR-STFT}} + 0.1\,\mathcal{L}_{adv} +
+  5.0\,\mathcal{L}_{FM} + 10^{-4}\,\mathcal{L}_{KL}$ (multi-resolution STFT, five EnCodec-style
+  discriminators with feature matching, KL to $\mathcal{N}(0,I)$).
+\end{itemize}
+
+\subsection{Target extractor: latent diffusion with a uDiT}
+\begin{itemize}
+\item \textbf{Inputs}: $\text{MLP}([z_t; z_m])$ (noisy target latent concatenated with the mixture latent), the
+  timestep embedding, and the cue latent $z_c$ through an MLP and a \textbf{condition transformer} (ViT, 12 layers,
+  384-d, 6 heads), whose output sequence is attended to by cross-attention.
+\item \textbf{uDiT block}: AdaLN(t) $\to$ MHSA (RoPE) $\to$ scale; MHCA to the condition (RoPE); AdaLN(t) $\to$ MLP
+  $\to$ scale. 12 blocks, 768-d, 12 heads; U-shaped long skips. 200.8\,M parameters.
+\item \textbf{Diffusion}: $v$-prediction, 1000 steps, $\beta \in [8.5\!\times\!10^{-4}, 1.2\!\times\!10^{-2}]$, a
+  modified (zero-terminal-SNR) scheduler; 50 sampling steps; no classifier-free guidance; \textbf{8 candidates,
+  the one with the highest WavLM speaker similarity to the cue is kept}.
+\[ z_t = \sqrt{\bar\alpha_t}\,z_y + \sqrt{1-\bar\alpha_t}\,\epsilon, \quad
+   v_t = \sqrt{\bar\alpha_t}\,\epsilon - \sqrt{1-\bar\alpha_t}\,z_y, \quad
+   \mathcal{L} = \mathbb{E}\,\lVert v_t - \hat v_\theta(z_t, t, z_m, z_c)\rVert^2 . \]
+\end{itemize}
+
+\subsection{Corrector}
+A one-step diffusion model on the complex STFT (Fast-GeCo network, multi-resolution U-Net, window 510, hop 128,
+reverse start $\tau = 0.5$). It starts from a noised \emph{mixture} and is conditioned on the reference $x_r$, the
+mixture and $\tau$; a continuous span of $\theta = 30\,\%$ of $x_r$ is masked during training so that it uses the
+mixture and can fix speaker errors. It is trained directly with negative SI-SNR.
+
+%=====================================================================
+\section{Our architecture and every change}\label{sec:ours}
+
+\subsection{Side-by-side view}
+Colour code used in the figure and in all tables:
+\SAME{} as in the paper \quad \MOD{} same role, changed \quad \REP{} different block \quad \NEW{} not in the paper
+\quad \REM{} dropped.
+
+\begin{center}
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[>=Stealth,
+  box/.style={draw, rounded corners, align=center, minimum height=12mm, minimum width=22mm, font=\small},
+  same/.style={box, fill=cSame}, mod/.style={box, fill=cMod}, rep/.style={box, fill=cRep},
+  new/.style={box, fill=cNew}, rem/.style={box, dashed, draw=cRepD, text=cRepD, fill=white},
+  none/.style={box, dotted, draw=gray, text=gray, fill=white, font=\scriptsize},
+  sig/.style={align=center, font=\small}, lab/.style={font=\scriptsize, fill=white, inner sep=1pt},
+  row/.style={font=\bfseries, anchor=east}]
+% column x positions: input 0 | encoder 2.6 | post-encoder 5.4 | condition net 8.2 | uDiT 11.4 | sampler 14.6 | decoder 17.6 | corrector 20.6 | out 22.6
+% ================= SoloSpeech (top)
+\node[row] at (-1.0, 6.2) {SoloSpeech};
+\node[sig] (pxm) at (0, 7.4) {mixture};
+\node[sig] (pxc) at (0, 5.0) {cue\\speech};
+\node[same] (pcm) at (2.6, 7.4) {T-F VAE\\encoder};
+\node[same] (pcc) at (2.6, 5.0) {T-F VAE\\encoder};
+\node[none] (pn1) at (5.4, 7.4) {(KL keeps $z$\\near $\mathcal N(0,I)$)};
+\node[none] (pn2) at (5.4, 5.0) {(no rate\\change)};
+\node[same] (pct) at (8.2, 5.0) {condition\\transformer\\12 L, 384-d};
+\node[same, minimum height=30mm, minimum width=24mm] (pte) at (11.4, 6.2) {uDiT\\12 layers\\768-d, 12 heads\\200.8 M};
+\node[same] (pdd) at (14.6, 6.2) {50 steps\\$\times$ 8 samples\\best WavLM sim.};
+\node[same] (pdec) at (17.6, 6.2) {VAE decoder\\+ iSTFT};
+\node[same] (pcor) at (20.6, 6.2) {corrector\\(masked $x_r$)};
+\node[sig] (py) at (22.6, 6.2) {$\hat y$};
+\draw[->] (pxm) -- (pcm); \draw[->] (pcm) -- (pn1); \draw[->] (pn1.east) -- node[lab, above]{$z_m$} (pte.west |- pn1);
+\draw[->] (pxc) -- (pcc); \draw[->] (pcc) -- (pn2); \draw[->] (pn2) -- (pct);
+\draw[->] (pct.east) -- node[lab, above]{cross-attn} (pte.west |- pct);
+\draw[->] (pte) -- (pdd); \draw[->] (pdd) -- (pdec); \draw[->] (pdec) -- (pcor); \draw[->] (pcor) -- (py);
+% ================= Ours (bottom)
+\node[row] at (-1.0, 1.2) {Ours};
+\node[sig] (oxm) at (0, 2.4) {mixture\\$s_L + s_R$};
+\node[sig] (oxc) at (0, 0.0) {EEG\\62 ch};
+\node[rep] (ocm) at (2.6, 2.4) {DAC encoder\\\textbf{frozen}};
+\node[rep] (occ) at (2.6, 0.0) {NODE\_V2\\\textbf{frozen}\\$e$, ear, hazard};
+\node[new] (oln) at (5.4, 2.4) {LatentNorm\\(per channel)};
+\node[new] (ors) at (5.4, 0.0) {causal\\resampler\\64$\to$50 Hz};
+\node[rep] (oct) at (8.2, 0.0) {MLP\\(+ ear,\\hazard)};
+\node[mod, minimum height=30mm, minimum width=24mm] (ote) at (11.4, 1.2) {uDiT\\8 layers\\256-d, 8 heads\\13.2 M};
+\node[mod] (odd) at (14.6, 1.2) {DDIM\\20 steps\\1 sample};
+\node[rep] (odec) at (17.6, 1.2) {RVQ (12) +\\DAC decoder\\\textbf{frozen}};
+\node[rem] (ocor) at (20.6, 1.2) {corrector\\not used};
+\node[sig] (oy) at (22.6, 1.2) {$\hat y$};
+\draw[->] (oxm) -- (ocm); \draw[->] (ocm) -- (oln); \draw[->] (oln.east) -- node[lab, above]{$z_m$} (ote.west |- oln);
+\draw[->] (oxc) -- (occ); \draw[->] (occ) -- (ors); \draw[->] (ors) -- (oct);
+\draw[->] (oct.east) -- node[lab, above]{cross-attn} (ote.west |- oct);
+\draw[->] (ote) -- (odd); \draw[->] (odd) -- (odec);
+\draw[->] (odec.east) -- ++(0.5,0) |- ++(0,-1.15) -| (oy.south);
+\draw[gray, dashed] (-2.4, 3.7) -- (23.2, 3.7);
+\end{tikzpicture}}
+\end{center}
+Columns are aligned: each block of our model sits under the block of SoloSpeech it replaces. Dotted boxes in the
+top row mark steps that SoloSpeech does not need; the output bypasses the unused corrector.
+
+\subsection{Change list with reasons}
+
+{\small
+\renewcommand{\arraystretch}{1.25}
+\setlength{\tabcolsep}{4pt}
+\begin{longtable}{@{}>{\raggedright}p{2.1cm} >{\raggedright}p{1.75cm} >{\raggedright}p{3.45cm} >{\raggedright}p{3.6cm} >{\raggedright\arraybackslash}p{4.85cm}@{}}
+\toprule
+Block & Change & SoloSpeech & Ours & Reason \\
+\midrule
+\endhead
+\multicolumn{5}{@{}l}{\textbf{Speech compressor / decompressor}} \\
+Audio latent & \REP & Own T-F VAE (49.3\,M), 128-d, 50\,Hz, trained 10 epochs on an A100 with STFT + GAN + KL losses &
+  Pretrained DAC 16\,kHz, frozen; continuous latent 1024-d at 50\,Hz &
+  AASD has 46 training stimuli (about 46 minutes of distinct audio); too little to train a codec with GAN losses.
+  A pretrained codec gives the same 50\,Hz rate and is already used by \code{switch\_tse}. \\
+Decoding & \REP & VAE decoder + iSTFT & Quantise with the 12 pretrained RVQ codebooks, then DAC decoder, 8-sample
+  delay removed & Measured: decoding the continuous latent gives only 1.8--3.1\,dB SI-SDR, the 12-codebook path
+  9.5--9.6\,dB (Table~\ref{tab:dac}). \\
+Latent scaling & \NEW & KL term keeps $z$ near $\mathcal{N}(0,I)$ & LatentNorm: per-channel training mean/std,
+  separate for mixture and target & DAC latents are not normalised (no KL); diffusion assumes unit-scale data. \\
+\midrule
+\multicolumn{5}{@{}l}{\textbf{Cue / condition path}} \\
+Cue signal & \REP & Clean cue utterance of the target speaker & Listener's EEG (62 ch, 128\,Hz) &
+  The task: which talker is attended is only known from the brain, and it changes during the trial. A fixed
+  enrolment would not follow switches and does not exist at test time. \\
+Cue encoder & \REP & Same VAE compressor ($z_c$) & NODE\_V2, pretrained on AASD attention decoding, frozen
+  (139\,k parameters): $e(t)$ 64-d, ear and hazard logits at 64\,Hz &
+  Re-uses an encoder that already decodes attention (ear) and switches (hazard); freezing avoids overfitting EEG on
+  792 training listens. One EEG encoder for the whole system (project decision). \\
+Rate matching & \NEW & not needed & Causal resampler 64\,$\to$\,50\,Hz: conv blocks, fractional-stride conv
+  (kernel 8, 25 phase embeddings), conv blocks & NODE\_V2 runs at 64\,Hz, DAC at 50\,Hz (ratio 32:25, not an
+  integer stride); causal so that frame $m$ uses no EEG after audio frame $m$. \\
+Condition network & \REP & ViT condition transformer, 12 layers, 384-d & MLP (Linear--SiLU--Linear, 258$\to$256) &
+  NODE\_V2 and the resampler already model time; a deep transformer on 792 listens of EEG would overfit (and the
+  results show overfitting even now, Section~\ref{sec:trainval}). \\
+Extra inputs & \NEW & -- & $\sigma(\text{ear})$ and $\sigma(\text{hazard})$ as 2 extra channels &
+  Direct ``which side'' and ``switch now'' evidence; their value is tested by the ablations. \\
+Condition length & \MOD & $L_c$ frames, unrelated to the mixture & Exactly the 200 frames of the window,
+  frame-aligned, plus 1\,s of EEG history & Attention changes over time, so the cue must be a time series aligned
+  with the audio; RoPE in cross-attention then means ``same time''. \\
+\midrule
+\multicolumn{5}{@{}l}{\textbf{Target extractor (uDiT)}} \\
+Size & \MOD & 12 layers, 768-d, 12 heads, 200.8\,M & 8 layers, 256-d, 8 heads, FFN 1024; 13.2\,M (+0.64\,M
+  conditioner) & Training data is about 1/10 of Libri2Mix train-360 and the GPU is one shared RTX 3090. \\
+Input projection & \MOD & MLP on $[z_t; z_m]$ & One Linear $2048 \to 256$ & Simplification; the first blocks
+  already mix the features. \\
+Cross-attention & \MOD & MHCA, conditional feature via MLP & Pre-norm (LayerNorm on queries and on the
+  condition), plain residual, no timestep gate & Implementation choice for stable training of the condition path
+  from the start (gates are zero-initialised elsewhere). \\
+Self-attn, MLP, AdaLN, RoPE, long skips & \SAME & adaLN, RoPE, U-skips & adaLN-Zero, RoPE, skip = concat + Linear
+  (U-ViT style) & As in the paper; the merge of skips is not specified there. \\
+Output & \MOD & MLP $\to \hat v$ & Final AdaLN + Linear $256 \to 1024$, zero-initialised & DiT convention; starts
+  as $\hat v = 0$. \\
+Dropout & \NEW & not stated & 0.1 & Small dataset. \\
+\midrule
+\multicolumn{5}{@{}l}{\textbf{Diffusion and sampling}} \\
+Objective & \SAME & $v$-prediction, MSE & $v$-prediction, MSE & -- \\
+Noise schedule & \MOD & 1000 steps, $\beta$ 8.5e-4 to 1.2e-2, zero terminal SNR & 1000 steps,
+  squared-cosine (\code{squaredcos\_cap\_v2}) rescaled to zero terminal SNR & Specified in the implementation plan; both reach
+  $\bar\alpha_T = 0$, which matches sampling from pure noise. \\
+Sampler & \MOD & 50 steps & DDIM, 20 steps, trailing spacing, $\eta = 0$ & Implementation plan; 2.3$\times$ faster
+  (Table~\ref{tab:lat}). \\
+Best of 8 & \REM & 8 samples, keep the highest WavLM similarity to the cue & One sample &
+  There is no cue audio to compare with; it would also cost 8$\times$ the compute. \\
+\midrule
+\multicolumn{5}{@{}l}{\textbf{Corrector}} \\
+Corrector & \REM & One-step T-F corrector, masked $x_r$, SI-SNR loss & Not used: $\hat y = x_r$ &
+  Scope of the first version (the plan covered the target extractor only). Candidate next step: it is designed to
+  fix wrong-speaker errors, our main error. \\
+\midrule
+\multicolumn{5}{@{}l}{\textbf{Data and training}} \\
+Target & \MOD & One fixed speaker per clip & The attended talker, switched sample-exactly at markers inside the
+  window & The AASD task. \\
+Clips & \MOD & Random 3\,s to full length & 4\,s windows on a 0.5\,s grid, $\geq 2$\,s into the trial, 50\,\% with a
+  switch & The 0.5\,s grid is an integer step at 16\,kHz, 128, 64 and 50\,Hz, so all streams align exactly; 2\,s
+  is the NODE\_V2 warm-up; balanced switch windows so switches are learned. \\
+Optimiser & \SAME & AdamW, lr $10^{-4}$, wd $10^{-4}$, batch 32, 200 epochs & same (effective batch 32) & -- \\
+Training extras & \NEW & -- & 1000 warm-up steps + cosine LR, EMA 0.999, bf16, grad-clip 1.0, early stopping
+  (patience 25 on val SI-SDRi) & Standard diffusion practice; early stopping because runs share one GPU. \\
+Augmentation & \NEW & -- & Random gain $\pm$6\,dB on mixture and target & Robustness to level differences (the
+  released stimuli are not level-matched). \\
+\bottomrule
+\end{longtable}}
+
+\subsection{Size}
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+ & SoloSpeech & Ours \\
+\midrule
+Target extractor (trainable) & 200.8\,M & 13.79\,M (uDiT 13.15\,M + conditioner 0.64\,M) \\
+Speech codec & 49.3\,M (trained) & 74.2\,M DAC (frozen) \\
+Cue / EEG encoder & shared VAE & 0.14\,M NODE\_V2 (frozen) \\
+Corrector & Fast-GeCo network & -- \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Ablation runs}
+All runs use the same model and training; only the condition differs.
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright}p{5.2cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+Run & Condition & Meaning \\
+\midrule
+\code{proposed} & $e$ + ear + hazard & the complete model \\
+\code{eeg\_e\_ear} & $e$ + ear & without the hazard \\
+\code{eeg\_e} & $e$ only & EEG embedding only \\
+\code{noeeg} & one learned constant token & lower bound: no information about the attended talker \\
+\code{overfit8} & $e$ + ear + hazard on 8 fixed training windows & check that the model can fit at all \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+%=====================================================================
+\section{Results}\label{sec:results}
+All numbers are on 4\,s windows at 16\,kHz against the dynamically attended talker. SI-SDRi is relative to the
+unprocessed mixture on the same window. ``Correct talker'' means the output is closer (SI-SDR) to the attended
+than to the unattended talker. Sampling: EMA weights of \code{best\_sisdr.pt}, DDIM 20 steps.
+\textbf{The test split has not been evaluated.}
+
+\subsection{Checks}
+\begin{table}[H]
+\centering
+\caption{DAC round trip of clean audio (8 validation stimuli, first 20\,s): the ceiling of any output.}\label{tab:dac}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+SI-SDR & left talker & right talker & mixture \\
+\midrule
+12 RVQ codebooks (used) & 9.63 dB & 9.48 dB & 8.82 dB \\
+continuous latent & 1.92 dB & 3.10 dB & 1.80 dB \\
+\bottomrule
+\end{tabular}
+\end{table}
+\begin{itemize}
+\item Switched target: encoding the switched waveform gives 9.31\,dB; switching separately encoded latents 9.02\,dB.
+\item Scheduler: $\bar\alpha_T = 0$; DDIM with the exact velocity returns $x_0$ for 10/20/50 steps.
+  Conditioner causal; gradients reach all trainable tensors; NODE\_V2 frozen and equal to the cache.
+\item \textbf{Overfit} (\code{overfit8}, 400 steps on 8 windows, raw weights): loss $0.99 \to 0.59$; SI-SDR
+  $+3.06$\,dB, SI-SDRi $+3.12$\,dB, correct talker 100\,\%. The model learns, but even memorising 8 windows stays
+  far below the 9.5\,dB codec ceiling within 400 steps.
+\end{itemize}
+
+\subsection{Training curves}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figs/training_curves.png}
+\caption{Validation SI-SDR and correct-talker rate (every 2 epochs, 96 windows) and validation velocity loss
+(every epoch, 256 windows) for all runs. Runs end at different epochs because of early stopping.}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Best validation epoch of each run (96 validation windows; mixture alone $\approx +0.64$\,dB SI-SDR).}
+\label{tab:val}
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+Run & Condition & Epochs & Best & SI-SDR & SI-SDRi & Correct \\
+\midrule
+\textbf{proposed} & $e$ + ear + hazard & 115 (early stop) & 90 & $\mathbf{-3.08}$ & $\mathbf{-3.72}$ & \textbf{72.9\,\%} \\
+eeg\_e\_ear & $e$ + ear & 99 (early stop) & 74 & $-3.30$ & $-3.94$ & 70.8\,\% \\
+eeg\_e & $e$ & 174 (early stop) & 148 & $-3.53$ & $-4.17$ & 70.8\,\% \\
+noeeg & none & 43 (early stop) & 18 & $-5.38$ & $-6.02$ & 52.1\,\% \\
+\midrule
+overfit8 & 8 train windows & 20 & 20 & $+3.06$ & $+3.12$ & 100\,\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Reading.} EEG carries a real signal: every EEG run picks the attended talker in 71--73\,\% of windows,
+against chance (52\,\%) without EEG. Ear and hazard give a small, consistent gain (0.2--0.45\,dB), not yet shown
+to be significant on 96 windows. The validation loss hardly separates the runs (0.553--0.562), so checkpoints are
+selected by sampled SI-SDR. Even the best run stays about 12.6\,dB below the codec ceiling.
+
+\subsection{Training windows vs.\ validation windows}\label{sec:trainval}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figs/train_vs_val.png}
+\caption{The same metrics on 256 fixed training windows (filled) and 256 fixed validation windows (open).}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{256 training and 256 validation windows, half with a switch (no gain augmentation). Mixture SI-SDR:
+$-0.03$\,dB (train), $+0.17$\,dB (val).}
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+Run & Split & SI-SDR & SI-SDRi & Correct & switch win. & stable win. & SI-SDR if correct \\
+\midrule
+proposed & train & $-0.30$ & $-0.27$ & 91.4\,\% & 93.0\,\% & 89.8\,\% & $+0.67$ \\
+ & val & $-3.81$ & $-3.98$ & 71.1\,\% & 71.4\,\% & 70.8\,\% & $-0.45$ \\
+eeg\_e\_ear & train & $-0.53$ & $-0.51$ & 90.6\,\% & 94.5\,\% & 86.7\,\% & $+0.50$ \\
+ & val & $-3.74$ & $-3.91$ & 73.8\,\% & 73.8\,\% & 73.8\,\% & $-0.83$ \\
+eeg\_e & train & $+0.37$ & $+0.40$ & 91.8\,\% & 95.3\,\% & 88.3\,\% & $+1.38$ \\
+ & val & $-3.78$ & $-3.95$ & 71.1\,\% & 71.4\,\% & 70.8\,\% & $-0.17$ \\
+noeeg & train & $-5.64$ & $-5.61$ & 49.2\,\% & 53.1\,\% & 45.3\,\% & $-2.54$ \\
+ & val & $-5.67$ & $-5.84$ & 51.6\,\% & 49.2\,\% & 53.8\,\% & $-2.59$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Reading.}
+\begin{enumerate}
+\item \textbf{The EEG talker choice overfits:} about 91\,\% correct on training windows, 71--74\,\% on validation
+  windows (a 20-point gap); without EEG both are at chance.
+\item \textbf{The generator underfits:} even on training windows with the correct talker the output reaches only
+  $+0.5$ to $+1.4$\,dB, far below the 9.5\,dB codec ceiling. Quality, not only the talker choice, limits the model.
+\item On validation the three EEG variants are within 0.1\,dB of each other on these 256 windows.
+\end{enumerate}
+
+\subsection{Latency}
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\linewidth]{figs/latency.png}
+\caption{Compute time of the complete model for one 4\,s window (batch 1, shared RTX 3090, median of 20 runs).}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Latency of the complete model. NODE\_V2 features are cached (139\,k parameters, negligible).}\label{tab:lat}
+\begin{tabular}{@{}rrrrrr@{}}
+\toprule
+DDIM steps & DAC encode & cond.\ + sampling & RVQ + decode & total & real-time factor \\
+\midrule
+1 & 26 ms & 41 ms & 58 ms & 125 ms & 0.03 \\
+5 & 26 ms & 199 ms & 57 ms & 282 ms & 0.07 \\
+10 & 26 ms & 357 ms & 57 ms & 440 ms & 0.11 \\
+\textbf{20 (used)} & 26 ms & 746 ms & 58 ms & \textbf{829 ms} & \textbf{0.21} \\
+50 & 26 ms & 1845 ms & 58 ms & 1929 ms & 0.48 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+\item \textbf{Compute:} about 37\,ms per DDIM step; 20 steps run about 5$\times$ faster than real time.
+\item \textbf{Algorithmic latency: 4\,s.} The EEG path is causal, but self- and cross-attention see the whole 4\,s
+  window, so the first sample can only be produced when the window is complete. End-to-end delay for streaming at
+  20 steps $\approx$ 4\,s + 0.83\,s $\approx$ 4.8\,s. Lower latency needs shorter or causal windows, not a faster
+  GPU.
+\end{itemize}
+
+\subsection{Inside the model: one validation window}
+Subject S5, \code{mix\_049}, 50.5--54.5\,s of the trial; attention switches left $\to$ right at 1.74\,s into the
+window (dashed line). Complete model (\code{proposed}). DAC heatmaps show the 64 most variable of the 1024 channels,
+standardised as the network sees them.
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=0.92\linewidth]{figs/1_latents.png}
+\caption{All latents of the window. The ear head turns from left to right about 0.7\,s after the true switch (at
+about 2.4\,s); the hazard head rises only slightly (to $\approx$0.55); the conditioner tokens change pattern
+together with the ear head, not at the true switch.}
+\end{figure}
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\linewidth]{figs/2_forward_diffusion.png}
+\caption{Forward diffusion of the target latent, $x_t = \sqrt{\bar\alpha_t}\,z_y + \sqrt{1-\bar\alpha_t}\,\epsilon$,
+for $t = 0 \dots 999$. Structure is mostly gone by $t \approx 700$ ($\bar\alpha = 0.2$); $t = 999$ is pure noise
+(zero terminal SNR). Bottom rows: three channels, blue $x_t$, dotted the clean $z_y$.}
+\end{figure}
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=0.9\linewidth]{figs/3_input_concat.png}
+\caption{The uDiT input $[x_t; z_m]$ at $t = 300$ and $t = 700$ (2048 channels, mapped by one Linear layer to 256).
+Bottom half: noisy target; top half: the clean mixture, which is never noised.}
+\end{figure}
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\linewidth]{figs/4_velocity.png}
+\caption{Ground-truth velocity $v$ against the uDiT prediction $\hat v$ at $t = 50, 300, 600, 950$, one channel
+trace each, and the error over all $t$ (8 noise draws per $t$). At high noise ($t \geq 600$) $\hat v$ follows $v$
+(cosine $\approx 0.8$): the model has learned the coarse structure. At low noise ($t < 300$) $\hat v$ is nearly
+flat (cosine 0.1--0.4), but the implied clean-latent error there is small. The clean-latent error grows towards
+high $t$, the stage that decides talker and content.}
+\end{figure}
+
+\clearpage
+%=====================================================================
+\section{Summary and next steps}
+\begin{itemize}
+\item \textbf{What works:} the EEG-conditioned diffusion extractor selects the attended talker well above chance
+  (72.9\,\% vs.\ 52\,\% on validation) through switches.
+\item \textbf{What limits it:} (i) the EEG cue overfits (91\,\% train vs.\ 71\,\% validation); (ii) the generator
+  underfits (about 0\,dB even on training windows, far below the 9.5\,dB codec ceiling);
+  (iii) the corrector of the paper, designed for exactly the wrong-speaker errors, is not used.
+\item \textbf{Candidate next steps} (each changes the agreed architecture, so each needs approval first):
+  the SoloSpeech corrector with masked reference; a larger uDiT or a condition transformer; stronger
+  regularisation or augmentation of the EEG path; best-of-$N$ selection with an EEG-based score.
+\item \textbf{Still to do:} test-set evaluation on whole listens (overlap-add, PESQ/STOI, switch F1 and latency,
+  subject-level bootstrap confidence intervals).
+\end{itemize}
+
+\textbf{Files.} Code: \code{src/eeg\_diffusion/solospeech/} (\code{train.py}, \code{eval\_splits.py},
+\code{visualize.py}, \code{docs/make\_report\_figs.py}). Results: \code{results/eeg\_diffusion/solospeech/}
+(\code{eval\_splits/summary.json}, \code{windows.csv}, \code{latency.json}, \code{figs/}). Histories:
+\code{checkpoints/eeg\_diffusion/solospeech/<run>/training\_history.csv}.
+
+\end{document}
