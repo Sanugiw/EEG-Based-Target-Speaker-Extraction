@@ -21,12 +21,14 @@ from .frozen import ROOT, load_cfg
 from .w2v import make_codec
 from .metrics import si_sdr_torch
 from .model import Extractor
+from .drift import DriftExtractor
 
 
 def load_run(run, device):
     ck = torch.load(ROOT / "checkpoints/eeg_diffusion/solospeech" / run / "best_sisdr.pt", map_location="cpu",
                     weights_only=False)
-    m = Extractor(ck["cfg"], ck["stats"])
+    Model = DriftExtractor if ck["cfg"]["model"].get("generator", "ddim") == "drift" else Extractor
+    m = Model(ck["cfg"], ck["stats"])
     m.load_state_dict(ck["ema"])
     return m.to(device).eval(), ck
 

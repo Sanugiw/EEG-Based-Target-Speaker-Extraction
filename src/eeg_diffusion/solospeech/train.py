@@ -31,6 +31,7 @@ from .frozen import ROOT, frozen_dac, load_cfg, param_digest, sha256
 from .metrics import si_sdr_torch
 from .model import Extractor
 from .w2v import make_codec, stats_path
+from .drift import DriftExtractor
 
 HIST_COLS = ["epoch", "step", "train_loss", "val_loss", "val_sisdr", "val_sisdri", "val_select", "lr", "sec",
              "max_mem_gb", "batch", "accum"]
@@ -85,6 +86,8 @@ class Trainer:
         cfg = load_cfg(args.config)
         if args.cond:
             cfg["model"]["cond"] = args.cond
+        if args.generator and args.generator != "ddim":
+            cfg["model"]["generator"] = args.generator   # ddim (default) | drift (one-step drifting model)
         if args.speech and args.speech != "dac":
             cfg["model"]["speech"] = args.speech       # speech encoders: dac (default) | w2v (+ bridge to DAC)
         tr = cfg["training"]
@@ -123,7 +126,12 @@ class Trainer:
         torch.manual_seed(tr["seed"])
         self.dac = make_codec(cfg, self.device)
         self.dac_digest = param_digest(self.dac.dac)
-        self.model = Extractor(cfg, self.stats).to(self.device)
+        Model = DriftExtractor if cfg["model"].get("generator", "ddim") == "drift" else Extractor
+        self.model = Model(cfg, self.stats).to(self.device)
+        if args.init:                                             # start from trained weights (EMA of a run)
+            ck = torch.load(ROOT / args.init, map_location="cpu", weights_only=False)
+            self.model.load_state_dict(ck["ema"])
+            print(f"initialised from {args.init} (epoch {ck['epoch']})", flush=True)
         self.ema = copy.deepcopy(self.model).eval()
         for p in self.ema.parameters():
             p.requires_grad_(False)
@@ -389,6 +397,8 @@ def main():
     ap.add_argument("--config", default=None)
     ap.add_argument("--cond", default=None)
     ap.add_argument("--speech", default=None, help="dac | w2v")
+    ap.add_argument("--generator", default=None, help="ddim | drift")
+    ap.add_argument("--init", default=None, help="checkpoint whose EMA weights initialise the model")
     ap.add_argument("--run_id", default=None)
     ap.add_argument("--resume", default="auto")
     ap.add_argument("--epochs", type=int, default=None)
