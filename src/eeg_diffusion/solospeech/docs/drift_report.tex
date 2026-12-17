@@ -1,0 +1,329 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.1cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+\captionsetup{font=small,labelfont=bf}
+\newcommand{\code}[1]{\texttt{#1}}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\sloppy
+
+\definecolor{cSame}{HTML}{E6E6E6}
+\definecolor{cMod}{HTML}{FCE3B0}
+\definecolor{cRep}{HTML}{F8C9C0}
+\definecolor{cNew}{HTML}{C9E0FA}
+\definecolor{cRepD}{HTML}{C0392B}
+\newcommand{\badge}[2]{\setlength{\fboxsep}{1.5pt}\colorbox{#1}{\scriptsize\sffamily\bfseries\strut #2}}
+\newcommand{\SAME}{\badge{cSame}{SAME}}
+\newcommand{\MOD}{\badge{cMod}{MODIFIED}}
+\newcommand{\REP}{\badge{cRep}{REPLACED}}
+\newcommand{\NEW}{\badge{cNew}{NEW}}
+\newcommand{\REM}{\badge{cSame}{\color{cRepD}REMOVED}}
+
+\title{EEG-conditioned SoloSpeech with a one-step drifting generator\\[3pt]
+\large DriftSE in place of DDIM: architecture, changes, and all results}
+\author{AASD project \textperiodcentered{} branch \code{Imesh} \textperiodcentered{} run \code{drift\_proposed}}
+\date{16 December 2026}
+
+\pagestyle{plain}
+\begin{document}
+\maketitle
+
+\begin{abstract}
+SoloSpeech v1 (our EEG-conditioned SoloSpeech, report \code{report.pdf}) extracts the attended talker from a mono
+mixture with a uDiT latent diffusion model on DAC latents, sampled with DDIM in 20 steps. Here only the
+\emph{diffusion part} is replaced by a \emph{drifting model} (DriftSE, Xu et al., arXiv 2604.24199; Drifting
+Models, Deng et al.): the same uDiT becomes a one-step generator $\hat x = f_\theta(\epsilon, z_m, C)$ trained with a
+drifting field that attracts generated latent frames to the attended target's frames and repels them from each
+other. DAC, NODE\_V2, the conditioner and the uDiT design are unchanged; training starts from SoloSpeech v1's
+weights. \textbf{Main result (96 validation windows):} the drift model runs in one network evaluation (102\,ms per
+4\,s window, 8$\times$ faster than DDIM-20) and picks the attended talker as often (72.9\,\%), but its output is
+much worse: $-7.96$\,dB SI-SDR, PESQ 1.13, STOI 0.516, against $-3.08$\,dB / 1.19 / 0.548 for DDIM-20 and
+$-2.17$\,dB / 1.23 / 0.611 for one DDIM step of the starting model. Drift training made the generator worse than
+its own initialisation. Section~\ref{sec:why} shows why: the drifting loss compares \emph{sets} of frames and is
+blind to their time order, which the waveform metrics need.
+\end{abstract}
+
+\setcounter{tocdepth}{1}
+\tableofcontents
+
+%=====================================================================
+\section{Task and starting point}
+\textbf{Task.} AASD: 18 listeners hear 60\,s dichotic two-talker mixtures and switch attention between ears several
+times per trial (markers 179/184) while 62-channel EEG is recorded. Input: the mono sum of both ears and the EEG.
+Output: the waveform of the talker attended \emph{at each moment}. Splits by StimList TrialID (792 / 144 / 144
+train / val / test listens, 44 / 8 / 8 stimuli). Windows are 4\,s on a 0.5\,s grid, half containing a switch.
+
+\textbf{Starting point, SoloSpeech v1} (\code{proposed}, epoch 90): frozen DAC 16\,kHz encoder (1024-d latents at
+50\,Hz), frozen NODE\_V2 EEG encoder ($e(t)$, ear and hazard logits at 64\,Hz), a causal 64$\to$50\,Hz resampler and
+MLP producing condition tokens $C$, an 8-layer 256-d uDiT (13.8\,M parameters) with cross-attention to $C$,
+$v$-prediction on a zero-terminal-SNR cosine schedule, 20 DDIM steps, then 12-codebook RVQ and the frozen DAC
+decoder. Validation: $-3.08$\,dB SI-SDR, 72.9\,\% correct talker.
+
+%=====================================================================
+\section{Drifting models and DriftSE}\label{sec:paper}
+A drifting model learns a \emph{one-step} map from noise to data. Instead of learning a velocity along a noise
+path, it moves its own output distribution towards the data distribution during training.
+
+\textbf{Generator.} $\hat x = f_\theta(\epsilon, y)$, $\epsilon\sim\mathcal N(0, I)$, conditioned on the input
+$y$ (in DriftSE the noisy speech). One evaluation at inference.
+
+\textbf{Drifting field.} For a generated sample $\hat x$, with positives $\{y^+_j\}$ (real targets) and negatives
+$\{\hat x_k\}$ (generated samples),
+\begin{equation}
+V(\hat x) = \sum_{\tau}\Big[\sum_j w^+_{j}(\hat x)\, y^+_j - \sum_k w^-_{k}(\hat x)\,\hat x_k\Big],\qquad
+w^\pm \propto \exp\!\big(-\lVert \hat x - \cdot\rVert / \tau\big),
+\end{equation}
+a kernel-weighted pull towards nearby real samples minus a push away from nearby generated samples, summed over
+temperatures $\tau$. When the generated distribution equals the data distribution, attraction and repulsion
+cancel and $V = 0$ (the equilibrium).
+
+\textbf{Loss.} $\mathcal L = \lVert \hat x - \mathrm{sg}(\hat x + V(\hat x))\rVert^2$, i.e.\ $\lVert V\rVert^2$ with
+the gradient moving $\hat x$ along $V$ ($\mathrm{sg}$ = stop-gradient).
+
+\textbf{DriftSE} applies this to speech enhancement: the field is computed on frame features of a self-supervised
+model (DistilHuBERT layers), frames pooled over the batch, temperatures $\tau\in\{0.1, 0.5, 1\}$.
+
+%=====================================================================
+\section{Our architecture and every change}\label{sec:ours}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{drift_diagram.pdf}
+\caption{Inference path (top) and training path (bottom). Blue = frozen; grey = trained, design unchanged
+(initialised from SoloSpeech v1); orange = new; red dashed = removed.}\label{fig:diagram}
+\end{figure}
+
+\textbf{Inference.} $z_m = \mathrm{LatentNorm}(\mathrm{DAC}_{\mathrm{enc}}(\text{mixture}))$,
+$C = \mathrm{cond}(\mathrm{NODE\_V2}(\text{EEG}))$, $\epsilon\sim\mathcal N(0, I)$ of shape $200\times1024$,
+\[
+\hat x = -\,\mathrm{uDiT}(\epsilon, z_m, t{=}999, C),\qquad \text{output} = \mathrm{DAC}_{\mathrm{dec}}\big(
+\mathrm{RVQ}_{12}(\mathrm{LatentNorm}^{-1}(\hat x))\big).
+\]
+At $t = 999$ the schedule has $\bar\alpha = 0$, so DDIM's $x_0$ estimate is exactly $-\hat v$: before drift
+training, this generator \emph{is} SoloSpeech v1 with one DDIM step.
+
+\textbf{Training.} For each 4\,s window, positives = the 200 frames of the attended target latent, negatives = the
+200 generated frames of the same window (each frame included in its own negatives, so $V = 0$ exactly when the two
+sets coincide). Distances $d = \lVert\cdot\rVert_2/\sqrt{1024}$, $\tau \in \{0.1, 0.5, 1\}$, loss as above. The uDiT
+and the conditioner are updated; DAC and NODE\_V2 stay frozen.
+
+\begin{longtable}{@{}p{3.0cm}p{1.9cm}p{4.4cm}p{6.0cm}@{}}
+\caption{Every component: SoloSpeech v1 / the DriftSE paper vs.\ this model.}\label{tab:changes}\\
+\toprule
+Component & Status & This model & Reason \\
+\midrule\endfirsthead
+\toprule Component & Status & This model & Reason \\ \midrule\endhead
+DAC encoder, RVQ, decoder & \SAME & frozen, 12 codebooks & the user's constraint: keep DAC for speech \\
+NODE\_V2 EEG encoder & \SAME & frozen, cached features & the user's constraint: NODE\_V2 for the EEG \\
+Resampler + conditioner MLP & \SAME & trained, init.\ from v1 & conditioning is not part of the diffusion \\
+uDiT network & \SAME & same design, init.\ from v1 & only the generative procedure changes \\
+DDIM sampler (20 steps) & \REM & --- & replaced by one generator evaluation \\
+$v$-prediction loss & \REP & drifting loss $\lVert V\rVert^2$ & the drifting-model objective \\
+Generator & \NEW & $\hat x = -\mathrm{uDiT}(\epsilon, z_m, 999, C)$ & reuses the trained network at the
+  pure-noise end; starts exactly at DDIM-1 of v1 \\
+Feature space of $V$ & \MOD & standardised DAC latent frames & DriftSE uses DistilHuBERT layers; we stay in the latent
+  the decoder consumes (no extra encoder) \\
+Positive / negative sets & \MOD & per window (200 frames each) & DriftSE pools over the batch; per window keeps the
+  field conditional on \emph{this} listener's attended talker \\
+Temperatures & \SAME & $\{0.1, 0.5, 1\}$, $d/\sqrt{1024}$ & as DriftSE (distance scaled for 1024-d frames) \\
+Training & \MOD & 33 epochs, AdamW $10^{-4}$, batch 32 & started from v1 (epoch 90); early stop after 25
+  epochs without a validation SI-SDRi gain \\
+\bottomrule
+\end{longtable}
+
+%=====================================================================
+\section{Results}\label{sec:results}
+All numbers on validation stimuli unless marked; 96 fixed validation windows (half with a switch) for model
+selection; 4\,s windows, EMA weights, metrics at 16\,kHz against the dynamically attended talker. Mixture alone:
+$+0.64$\,dB SI-SDR, PESQ 1.20, STOI 0.648 on these windows. No test-set numbers.
+
+\subsection{Checks}
+\begin{itemize}
+\item \textbf{Field equilibrium:} $|V| = 0.000$ for identical generated and target sets, $111.2$ for shifted sets.
+\item \textbf{Initialisation:} the untrained generator reproduces v1's one-step DDIM result ($-2.17$\,dB).
+\item \textbf{Frozen parts:} DAC fingerprint checked every epoch; NODE\_V2 features hash-checked.
+\item \textbf{Smoke run} (12 steps): loss 0.18$\to$0.13; 3.3\,GB GPU memory.
+\end{itemize}
+
+\subsection{Training}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figs/drift/training.png}
+\caption{Left: validation SI-SDR (epoch 0 = initialisation = v1 with one DDIM step). Middle: correct-talker rate.
+Right: drifting loss on training batches and on 256 validation windows.}\label{fig:train}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Validation every 2 epochs (96 windows). Best epoch 8; early stop at epoch 33 (about 5.3\,min per epoch).}
+\small
+\begin{tabular}{@{}rrrrrr@{}}
+\toprule
+epoch & train loss & val loss & val SI-SDR & val SI-SDRi & correct talker \\
+\midrule
+0 (init) & --- & --- & $-$2.17 & $-$2.81 & 70.8\,\% \\
+2 & 0.120 & 0.182 & $-$9.61 & $-$10.24 & 69.8\,\% \\
+4 & 0.113 & 0.183 & $-$8.56 & $-$9.20 & 75.0\,\% \\
+\textbf{8 (best)} & 0.103 & 0.187 & \textbf{$-$7.95} & \textbf{$-$8.59} & 72.9\,\% \\
+16 & 0.090 & 0.199 & $-$8.49 & $-$9.13 & 69.8\,\% \\
+24 & 0.082 & 0.204 & $-$8.64 & $-$9.28 & 67.7\,\% \\
+32 & 0.076 & 0.209 & $-$8.56 & $-$9.20 & 71.9\,\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+\item \textbf{The first two epochs destroy quality:} $-2.17\to-9.61$\,dB. The loss then partly recovers it
+  ($-7.95$ at epoch 8) but never returns to the starting point.
+\item \textbf{Train loss falls, validation loss rises from the first epoch} (0.137$\to$0.075 vs.\ 0.181$\to$0.210):
+  the field is driven to zero on training windows but not on unseen stimuli.
+\item \textbf{Correct talker is unchanged} (67--75\,\%): the talker is chosen by the EEG conditioning, which the
+  drifting loss barely affects.
+\end{itemize}
+
+\subsection{Training windows vs.\ validation windows}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figs/drift/train_vs_val.png}
+\caption{256 fixed training windows (filled) and 256 validation windows (open), no gain augmentation.}
+\end{figure}
+\begin{table}[H]
+\centering
+\caption{256 windows each. Mixture SI-SDR: $-0.03$\,dB (train), $+0.17$\,dB (val).}
+\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+& \multicolumn{3}{c}{train} & \multicolumn{3}{c}{validation} \\
+\cmidrule(lr){2-4}\cmidrule(l){5-7}
+model & SI-SDR & correct & SI-SDR if correct & SI-SDR & correct & SI-SDR if correct \\
+\midrule
+drift (epoch 8) & $-$2.71 & 95.3\,\% & $-$1.92 & $-$8.20 & 75.4\,\% & $-$4.32 \\
+SoloSpeech v1 (DDIM-20) & $-$0.30 & 91.4\,\% & $+$0.67 & $-$3.81 & 71.1\,\% & $-$0.45 \\
+\bottomrule
+\end{tabular}
+\end{table}
+Even on training windows where it follows the right talker 95\,\% of the time, the drift output stays below the
+mixture ($-1.9$\,dB when correct): the problem is the quality of the generated speech, not the talker choice.
+
+\subsection{Cost and quality}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figs/drift/cost_quality.png}
+\caption{Compute per 4\,s window (batch 1, RTX 3090) next to SI-SDR, PESQ and STOI on the same 96 validation
+windows. Dashed line = the unprocessed mixture.}\label{fig:cq}
+\end{figure}
+\begin{table}[H]
+\centering
+\caption{Cost and quality. RTF = compute time / 4\,s.}
+\small
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+model & NFE & total & RTF & SI-SDR & SI-SDRi & PESQ & STOI \\
+\midrule
+SoloSpeech v1, DDIM-20 (used) & 20 & 829 ms & 0.207 & $-$3.08 & $-$3.72 & 1.19 & 0.548 \\
+SoloSpeech v1, DDIM-1 & 1 & 125 ms & 0.031 & \textbf{$-$2.17} & \textbf{$-$2.81} & \textbf{1.23} & \textbf{0.611} \\
+drift, 1 step (epoch 8) & 1 & \textbf{102 ms} & \textbf{0.025} & $-$7.96 & $-$8.59 & 1.13 & 0.516 \\
+mixture (no processing) & --- & --- & --- & $+$0.64 & 0 & 1.20 & 0.648 \\
+\bottomrule
+\end{tabular}
+\end{table}
+The drift model is as fast as one DDIM step (the same single uDiT call; the two timings were taken at different times on the
+shared GPU, so the 23\,ms difference is not meaningful), but on every quality metric it is the worst of the three. Its algorithmic latency is
+still 4\,s, because the uDiT attends over the whole window.
+
+\subsection{Inside the model: one validation window}\label{sec:inside}
+The same window as in the v1 report: listener S5, \code{mix\_049}, 50.5--54.5\,s, attention switch at 1.74\,s.
+On this window: mixture $-3.9$\,dB, DDIM-20 $-0.5$\,dB, generator at initialisation $+1.8$\,dB, trained drift
+generator $-7.0$\,dB.
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=0.92\linewidth]{figs/drift/d1_latents.png}
+\caption{Latents of the window (64 most variable of 1024 channels, standardised): mixture input, attended target
+(the positives), unattended talker, EEG ear/hazard probabilities, the drift output, the DDIM-20 output of v1 and
+the drift error.}
+\end{figure}
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\linewidth]{figs/drift/d2_field.png}
+\caption{The drifting field on this window, at initialisation (top row) and after training (middle row).
+Heatmaps: attraction weights $w^+$ from each generated frame (rows) to the target frames (columns) for each
+$\tau$; a bright diagonal means each generated frame is pulled towards the target frame \emph{at the same time}.
+Right: per-frame norms of attraction, repulsion and $V$. Bottom left: frame-wise distance to the target; bottom
+right: the weight with which a frame repels itself at $\tau = 0.1$.}\label{fig:field}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.75\linewidth]{figs/drift/d4_pca.png}
+\caption{All frames of the window projected on the target's first two principal axes. Orange = target
+(positives), blue = drift output, green = DDIM-20 output.}\label{fig:pca}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figs/drift/d3_noise.png}
+\caption{Eight noise draws $\epsilon$ for the same input: spread of the generated frames over draws and distance
+of their mean to the target (left); SI-SDR of each draw (right).}\label{fig:noise}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figs/drift/d5_waveforms.png}
+\caption{Waveforms of the window with SI-SDR to the attended talker; dashed = attention switch.}
+\end{figure}
+
+%=====================================================================
+\section{Why drift training hurts here}\label{sec:why}
+\begin{enumerate}
+\item \textbf{The field ignores time order.} $V$ compares the \emph{set} of generated frames with the \emph{set} of
+  target frames: any permutation of the frames gives the same field. A generated frame at 1.0\,s is equally
+  satisfied by matching the target frame at 3.0\,s. Waveform metrics (and listening) need each frame at its own
+  time. In Figure~\ref{fig:field} the bright diagonal of $w^+$ (frame-to-same-time attraction) is clear at
+  initialisation and fades after training, while $|V|$ falls to about 0.25: the loss is satisfied without the
+  frames being in the right place. DriftSE's setting differs (enhancement of one talker, frames of a
+  self-supervised speech model pooled over the batch), so it does not necessarily face the same problem.
+\item \textbf{The outputs contract.} The trained generator's frames occupy a much smaller region than the target's
+  (Figure~\ref{fig:pca}), and its frames repel each other less (self-weight falls from about 0.9 to 0.1--0.4):
+  generated frames become similar to each other, i.e.\ an averaged, smeared output.
+\item \textbf{A weak training signal per window.} With 200 positives per window and only one window as reference,
+  the kernel estimate of the target distribution is coarse; DriftSE pools over the whole batch. Pooling, however,
+  would lose the conditioning on the attended talker, which is why we did not.
+\item \textbf{Noise barely matters.} Eight draws of $\epsilon$ give $-7.0\pm0.4$\,dB on this window
+  (Figure~\ref{fig:noise}): the generator behaves almost deterministically, so the drifting objective does not buy
+  diversity either.
+\end{enumerate}
+
+%=====================================================================
+\section{Summary}
+\begin{itemize}
+\item Replacing DDIM with a drifting-model generator gives one network evaluation per 4\,s window (102\,ms, RTF
+  0.025), as fast as one DDIM step, with the same talker choice (72.9\,\%).
+\item Quality is clearly worse: $-7.96$\,dB SI-SDR, PESQ 1.13, STOI 0.516, below both DDIM-20 of SoloSpeech v1
+  ($-3.08$\,dB) and its own initialisation, one DDIM step ($-2.17$\,dB).
+\item The main reason is that the drifting field is permutation-invariant over the frames of a window, while the
+  task needs time-aligned frames.
+\item For a one-step model the better route is a direct, time-aligned objective: the direct EEG flow model
+  (\code{src/eeg\_diffusion/direct\_eeg\_flow}), trained with frame-wise latent losses plus waveform SI-SDR and
+  STFT losses through the frozen codec, reaches $-0.15$\,dB SI-SDR with 76\,\% correct talker (validation, best
+  epoch 22) in one evaluation.
+\end{itemize}
+
+\textbf{Reproduce.}
+\begin{verbatim}
+bash src/eeg_diffusion/solospeech/run_drift.sh      # train + eval_splits
+PY=".venv/bin/python -m src.eeg_diffusion.solospeech"
+$PY.eval_tradeoff --run drift_proposed --steps 1
+$PY.visualize_drift
+$PY.docs.make_drift_figs
+\end{verbatim}
+\end{document}

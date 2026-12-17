@@ -407,30 +407,43 @@ noeeg & train & $-5.64$ & $-5.61$ & 49.2\,\% & 53.1\,\% & 45.3\,\% & $-2.54$ \\
 \item On validation the three EEG variants are within 0.1\,dB of each other on these 256 windows.
 \end{enumerate}
 
-\subsection{Latency}
+\subsection{Latency and the quality trade-off}
 \begin{figure}[H]
 \centering
-\includegraphics[width=0.8\linewidth]{figs/latency.png}
-\caption{Compute time of the complete model for one 4\,s window (batch 1, shared RTX 3090, median of 20 runs).}
+\includegraphics[width=\linewidth]{figs/tradeoff.png}
+\caption{Cost and quality side by side for each DDIM step count (same model, epoch 90; 96 validation windows,
+EMA weights, fixed seed). Left: compute for one 4\,s window (batch 1, shared RTX 3090, median of 20 runs), split
+into DAC encoding, conditioner + uDiT sampling and RVQ + DAC decoding. Right: SI-SDR, wide-band PESQ and STOI at
+16\,kHz against the attended talker; dashed line = the unprocessed mixture; orange = best setting.}\label{fig:tradeoff}
 \end{figure}
 
 \begin{table}[H]
 \centering
-\caption{Latency of the complete model. NODE\_V2 features are cached (139\,k parameters, negligible).}\label{tab:lat}
-\begin{tabular}{@{}rrrrrr@{}}
+\caption{Cost and quality per DDIM step count. NODE\_V2 features are cached (139\,k parameters, negligible).
+Mixture alone: PESQ 1.20, STOI 0.648.}\label{tab:lat}
+\small
+\begin{tabular}{@{}rrrrrrrrr@{}}
 \toprule
-DDIM steps & DAC encode & cond.\ + sampling & RVQ + decode & total & real-time factor \\
+DDIM steps & cond.\ + sampling & total & RTF & SI-SDR & SI-SDRi & PESQ & STOI & correct talker \\
 \midrule
-1 & 26 ms & 41 ms & 58 ms & 125 ms & 0.03 \\
-5 & 26 ms & 199 ms & 57 ms & 282 ms & 0.07 \\
-10 & 26 ms & 357 ms & 57 ms & 440 ms & 0.11 \\
-\textbf{20 (used)} & 26 ms & 746 ms & 58 ms & \textbf{829 ms} & \textbf{0.21} \\
-50 & 26 ms & 1845 ms & 58 ms & 1929 ms & 0.48 \\
+\textbf{1} & 41 ms & \textbf{125 ms} & 0.03 & \textbf{$-$2.17} & \textbf{$-$2.81} & \textbf{1.23} & \textbf{0.611} & 70.8\,\% \\
+5 & 199 ms & 282 ms & 0.07 & $-$2.46 & $-$3.09 & 1.22 & 0.581 & 70.8\,\% \\
+10 & 357 ms & 440 ms & 0.11 & $-$2.91 & $-$3.55 & 1.19 & 0.561 & 70.8\,\% \\
+20 (used) & 746 ms & 829 ms & 0.21 & $-$3.08 & $-$3.72 & 1.19 & 0.548 & 72.9\,\% \\
+50 & 1845 ms & 1929 ms & 0.48 & $-$3.40 & $-$4.04 & 1.18 & 0.534 & 72.9\,\% \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 \begin{itemize}
+\item \textbf{Trade-off:} there is none in the usual direction. Every extra step costs about 37\,ms but makes all
+  three quality measures \emph{worse}: from 1 to 50 steps SI-SDR falls by 1.2\,dB, PESQ by 0.05 and STOI by 0.08.
+  One step gives the posterior-mean estimate, which is smooth but close to the target; more steps commit to sharper
+  detail that the model must invent, and where it is wrong every metric drops. One step is both the best and the
+  cheapest setting (6.6$\times$ faster than the 20 used).
+\item \textbf{Talker choice does not depend on the step count} (71--73\,\%): it is set by the EEG conditioning.
+\item \textbf{Absolute quality is low at every setting:} PESQ stays at the mixture's level and STOI below it, so no
+  step count makes the speech more intelligible than the unprocessed mixture.
 \item \textbf{Compute:} about 37\,ms per DDIM step; 20 steps run about 5$\times$ faster than real time.
 \item \textbf{Algorithmic latency: 4\,s.} The EEG path is causal, but self- and cross-attention see the whole 4\,s
   window, so the first sample can only be produced when the window is complete. End-to-end delay for streaming at

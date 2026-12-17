@@ -1,0 +1,57 @@
+paths:
+  base_config: src/eeg_diffusion/solospeech/config.yaml        # data grid, NODE_V2 checkpoint, cache of the baseline
+  conditioner_ckpt: checkpoints/eeg_diffusion/solospeech/proposed/best_sisdr.pt   # fitted resampler + MLP (EMA keys cond.*)
+  checkpoints: checkpoints/eeg_diffusion/direct_eeg_flow
+  results: results/eeg_diffusion/direct_eeg_flow
+
+data:
+  ctx_s: 1.0                # real past audio + EEG context before every 4 s window (not scored)
+  p_switch: 0.5
+  p_pair: 0.5               # fraction of batch items drawn as same-stimulus / different-attention listener pairs
+  pair_min_diff_s: 0.5      # attention must differ on at least this much of the window
+  gain_db: 6.0              # shared within a pair
+  silent_db: -50.0          # target windows below this RMS (dBFS) are excluded from the SI-SDR loss
+
+model:
+  width: 256
+  expansion: 512
+  kernel: 3
+  dilations: [1, 2, 4, 8, 16, 32]
+  s4d_after: [3, 6]
+  s4d_state: 64
+  film_init: 0.001
+  head_init: 0.001
+  a_min: 0.10
+  a_max: 0.85
+  memory: adaptive          # adaptive | bypass (h_n = c_n)
+
+loss:
+  alpha_start: 1.0
+  alpha_end: 0.2
+  alpha_hold: 0.10          # fraction of optimizer steps at alpha_start
+  alpha_end_at: 0.70
+  w_interval: 0.5
+  w_endpoint: 0.5
+  w_sisdr: 0.1
+  w_mrstft: 0.5
+  fft_sizes: [256, 512, 1024]
+  endpoint_only: false      # ablation: no interval loss (only the deployment endpoint)
+  waveform: true            # ablation: false = no decoded-waveform losses
+
+training:
+  epochs: 200
+  steps_per_epoch: 360
+  effective_batch: 32
+  batch_size: auto
+  learning_rate: 0.0002
+  weight_decay: 0.01
+  warmup_frac: 0.05
+  gradient_clip_norm: 1.0
+  ema_decay: 0.999
+  mixed_precision: bf16
+  seed: 42
+  early_stopping_patience: 25   # validation checks
+  val_every: 2
+  val_windows: 96
+  snapshot_every: 5
+  num_workers: 3

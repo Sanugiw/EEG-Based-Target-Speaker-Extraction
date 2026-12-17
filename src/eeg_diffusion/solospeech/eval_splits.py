@@ -91,6 +91,8 @@ def main():
     ap.add_argument("--n", type=int, default=256)
     ap.add_argument("--steps", type=int, default=20)
     ap.add_argument("--latency_only", action="store_true")
+    ap.add_argument("--no_latency", action="store_true")
+    ap.add_argument("--tag", default=None, help="output suffix (default: from the run list)")
     a = ap.parse_args()
     device = "cuda"
     cfg = load_cfg()
@@ -106,15 +108,16 @@ def main():
         return codecs[kind]
     sets = {s: Windows(data, cfg, s, train=False, n_fixed=a.n, seed=1) for s in a.splits}
 
-    model, ck0 = load_run(a.runs[0], device)
-    dac = codec(ck0)
-    lat = {"run": a.runs[0]}
-    for steps in sorted({a.steps, 1, 5, 10, 50}):
-        lat[f"steps_{steps}"] = latency(model, dac, sets[a.splits[-1]], steps, device)
-    (out / f"latency_{a.runs[0]}.json" if a.runs[0] != "proposed" else out / "latency.json").write_text(json.dumps(lat, indent=2))
-    print(json.dumps(lat[f"steps_{a.steps}"], indent=2), flush=True)
-    if a.latency_only:
-        return
+    if not a.no_latency:
+        model, ck0 = load_run(a.runs[0], device)
+        dac = codec(ck0)
+        lat = {"run": a.runs[0]}
+        for steps in sorted({a.steps, 1, 5, 10, 50}):
+            lat[f"steps_{steps}"] = latency(model, dac, sets[a.splits[-1]], steps, device)
+        (out / f"latency_{a.runs[0]}.json" if a.runs[0] != "proposed" else out / "latency.json").write_text(json.dumps(lat, indent=2))
+        print(json.dumps(lat[f"steps_{a.steps}"], indent=2), flush=True)
+        if a.latency_only:
+            return
 
     rows, summ = [], {}
     for run in a.runs:
@@ -133,6 +136,7 @@ def main():
         del model
         torch.cuda.empty_cache()
     tag = "" if a.runs == ["proposed", "eeg_e", "eeg_e_ear", "noeeg"] else "_" + "_".join(a.runs)
+    tag = f"_{a.tag}" if a.tag else tag
     pd.DataFrame(rows).to_csv(out / f"windows{tag}.csv", index=False)
     (out / f"summary{tag}.json").write_text(json.dumps(summ, indent=2))
 
