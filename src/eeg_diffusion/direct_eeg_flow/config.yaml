@@ -10,6 +10,7 @@ data:
   p_pair: 0.5               # fraction of batch items drawn as same-stimulus / different-attention listener pairs
   pair_min_diff_s: 0.5      # attention must differ on at least this much of the window
   gain_db: 6.0              # shared within a pair
+  talker_gain_db: 0.0       # regularisation: independent +-dB on each talker before summing (0 = off)
   silent_db: -50.0          # target windows below this RMS (dBFS) are excluded from the SI-SDR loss
 
 model:
@@ -24,6 +25,9 @@ model:
   a_min: 0.10
   a_max: 0.85
   memory: adaptive          # adaptive | bypass (h_n = c_n)
+  dropout: 0.0              # regularisation: dropout in every TCN block and S4D layer (training only)
+  cond_dropout: 0.0         # regularisation: probability of zeroing an example's EEG condition (c, p)
+  cond_noise: 0.0           # regularisation: Gaussian noise on c, relative to its per-example std
 
 loss:
   alpha_start: 1.0

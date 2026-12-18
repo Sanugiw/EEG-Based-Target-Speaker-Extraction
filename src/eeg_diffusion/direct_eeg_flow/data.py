@@ -26,11 +26,14 @@ class Ctx:
         self.T = self.n * data.lat_fs // data.sr                     # 250
         self.T_valid = data.win * data.lat_fs // data.sr             # 200
 
-    def get(self, li, s0, gain=1.0, eeg_li=None):
+    def get(self, li, s0, gain=1.0, eeg_li=None, talker_gain=(1.0, 1.0)):
         d = self.data
         l = d.listens[li]
         a0 = s0 - self.ctx
-        mix, att, other = d.streams(l, a0, self.n)
+        x = d.audio[l["mix_file"]][:, a0:a0 + self.n] * np.asarray(talker_gain, np.float32)[:, None]
+        lab = d.label16(l, a0, self.n)
+        att, other = np.where(lab == 0, x[0], x[1]), np.where(lab == 0, x[1], x[0])
+        mix = x[0] + x[1]
         f1 = (s0 + d.win) * d.node_fs // d.sr
         f0 = a0 * d.node_fs // d.sr - self.hist
         assert f0 >= 0 and f0 % 32 == 0, (s0, f0)
@@ -82,6 +85,10 @@ class TrainPairs(Dataset):
         li, s0 = self.items[sw][self.rng.integers(len(self.items[sw]))]
         return li, s0, 10 ** (self.rng.uniform(-self.d["gain_db"], self.d["gain_db"]) / 20)
 
+    def tg(self):
+        t = self.d.get("talker_gain_db", 0.0)
+        return tuple(10 ** (self.rng.uniform(-t, t, 2) / 20)) if t > 0 else (1.0, 1.0)
+
     def __getitem__(self, i):
         if not hasattr(self, "_seeded"):
             info = torch.utils.data.get_worker_info()
@@ -91,9 +98,10 @@ class TrainPairs(Dataset):
         if self.rng.random() < self.d["p_pair"]:
             o = self.partner(li, s0)
             if o is not None:
-                return [self.c.get(li, s0, g), self.c.get(o, s0, g)]
+                tg = self.tg()                                         # shared: the pair keeps one mixture
+                return [self.c.get(li, s0, g, talker_gain=tg), self.c.get(o, s0, g, talker_gain=tg)]
         li2, s02, g2 = self.draw()
-        return [self.c.get(li, s0, g), self.c.get(li2, s02, g2)]
+        return [self.c.get(li, s0, g, talker_gain=self.tg()), self.c.get(li2, s02, g2, talker_gain=self.tg())]
 
 
 class Panel(Dataset):

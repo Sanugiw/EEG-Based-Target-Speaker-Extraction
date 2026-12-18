@@ -41,6 +41,8 @@
 \date{11 December 2026}
 
 \pagestyle{plain}
+\definecolor{figChg}{HTML}{B7E4B0}
+\definecolor{figSame}{HTML}{D9D9D9}
 \begin{document}
 \maketitle
 
@@ -140,7 +142,8 @@ mixture and can fix speaker errors. It is trained directly with negative SI-SNR.
 \section{Our architecture and every change}\label{sec:ours}
 
 \subsection{Side-by-side view}
-Colour code used in the figure and in all tables:
+In the figure, \colorbox{figChg}{green} blocks are replaced, new or dropped compared with the paper
+and \colorbox{figSame}{grey} blocks are the paper's own blocks (kept as they are, or resized like the uDiT and the sampler). The tables below keep the finer colour code:
 \SAME{} as in the paper \quad \MOD{} same role, changed \quad \REP{} different block \quad \NEW{} not in the paper
 \quad \REM{} dropped.
 
@@ -148,8 +151,8 @@ Colour code used in the figure and in all tables:
 \resizebox{\linewidth}{!}{%
 \begin{tikzpicture}[>=Stealth,
   box/.style={draw, rounded corners, align=center, minimum height=12mm, minimum width=22mm, font=\small},
-  same/.style={box, fill=cSame}, mod/.style={box, fill=cMod}, rep/.style={box, fill=cRep},
-  new/.style={box, fill=cNew}, rem/.style={box, dashed, draw=cRepD, text=cRepD, fill=white},
+  same/.style={box, fill=figSame}, mod/.style={box, fill=figSame}, rep/.style={box, fill=figChg},
+  new/.style={box, fill=figChg}, rem/.style={box, dashed, draw=green!50!black, text=green!40!black, fill=figChg!40},
   none/.style={box, dotted, draw=gray, text=gray, fill=white, font=\scriptsize},
   sig/.style={align=center, font=\small}, lab/.style={font=\scriptsize, fill=white, inner sep=1pt},
   row/.style={font=\bfseries, anchor=east}]

@@ -61,8 +61,9 @@ class FiLM(nn.Module):
 
 
 class TCNBlock(nn.Module):
-    def __init__(self, d, d_exp, kernel, dilation, d_cond, film_init):
+    def __init__(self, d, d_exp, kernel, dilation, d_cond, film_init, dropout=0.0):
         super().__init__()
+        self.drop = nn.Dropout(dropout)
         self.film = FiLM(d, d_cond, film_init)
         self.pw1 = nn.Linear(d, d_exp)
         self.dw = nn.Conv1d(d_exp, d_exp, kernel, dilation=dilation, groups=d_exp)
@@ -75,7 +76,7 @@ class TCNBlock(nn.Module):
         u = torch.cat([u.new_zeros(u.shape[0], u.shape[1], self.pad) if cache is None else cache, u], -1)
         new = u[:, :, -self.pad:]
         u = F.silu(self.dw(u)).transpose(1, 2)
-        return x + self.pw2(u), new
+        return x + self.drop(self.pw2(self.drop(u))), new
 
 
 class S4D(nn.Module):
@@ -133,8 +134,9 @@ class S4D(nn.Module):
 
 
 class S4DLayer(nn.Module):
-    def __init__(self, d, n_state):
+    def __init__(self, d, n_state, dropout=0.0):
         super().__init__()
+        self.drop = nn.Dropout(dropout)
         self.ln = nn.LayerNorm(d)
         self.s4d = S4D(d, n_state)
         self.out = nn.Linear(d, d)
@@ -145,7 +147,7 @@ class S4DLayer(nn.Module):
             y, state = self.s4d.step(z, state)
         else:
             y = self.s4d(z)
-        return x + self.out(F.silu(y)), state
+        return x + self.drop(self.out(F.silu(y))), state
 
 
 class DirectFlow(nn.Module):
@@ -157,10 +159,11 @@ class DirectFlow(nn.Module):
         self.temb = nn.Sequential(nn.Linear(256, d), nn.SiLU(), nn.Linear(d, d))
         self.hproj = nn.Linear(cond_dim, d)
         self.film_in = FiLM(d, d, m["film_init"])
-        self.blocks = nn.ModuleList(TCNBlock(d, m["expansion"], m["kernel"], dl, d, m["film_init"])
+        p = m.get("dropout", 0.0)
+        self.blocks = nn.ModuleList(TCNBlock(d, m["expansion"], m["kernel"], dl, d, m["film_init"], p)
                                     for dl in m["dilations"])
         self.s4d_after = list(m["s4d_after"])
-        self.s4d = nn.ModuleList(S4DLayer(d, m["s4d_state"]) for _ in self.s4d_after)
+        self.s4d = nn.ModuleList(S4DLayer(d, m["s4d_state"], p) for _ in self.s4d_after)
         self.ln_out = nn.LayerNorm(d)
         self.head = nn.Linear(d, latent_dim)
         nn.init.normal_(self.head.weight, 0, m["head_init"])

@@ -1,0 +1,103 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=2.2cm]{geometry}
+\usepackage{graphicx,booktabs,float,xcolor,amsmath}
+\definecolor{g}{HTML}{2E7D32}
+\title{Direct EEG flow: regularised run (\texttt{reg}) vs.\ \texttt{main}}
+\author{AASD, branch Imesh}
+\date{18 December 2026}
+\begin{document}
+\maketitle
+
+\section{What was done}
+The run \texttt{main} overfits: validation SI-SDR peaks at epoch 22 and falls from then on, while the
+training loss keeps improving. The run \texttt{reg} trains the same model (3.43\,M trainable parameters,
+same data, losses and early-stopping rule; NODE\_V2 and DAC frozen and unchanged) with five
+regularisers switched on by \texttt{--regularize}:
+
+\begin{table}[H]\centering\small
+\begin{tabular}{lll}\toprule
+Regulariser & \texttt{main} & \texttt{reg} \\\midrule
+Dropout in the TCN blocks and S4D layers & 0 & 0.1 \\
+EEG-condition dropout (whole example: $c$ and ear/hazard set to 0) & 0 & 0.1 \\
+Gaussian noise on the EEG condition (std, relative) & 0 & 0.1 \\
+Random per-talker gain before mixing (both pair members share it) & 0 & $\pm3$\,dB \\
+AdamW weight decay & default & 0.05 \\
+Maximum epochs & 200 & 80 \\\bottomrule
+\end{tabular}\end{table}
+
+\texttt{reg} stopped after epoch 37 of 80 when its tmux session ended. The best checkpoint (epoch 12,
+EMA weights, chosen on validation SI-SDR as for \texttt{main}) was evaluated with the same scripts as
+\texttt{main}: validation and test, 96 and 256 fixed windows, continuous 144 listens, and streaming.
+
+\section{Training curves}
+\begin{figure}[H]\centering
+\includegraphics[width=\linewidth]{figs/reg_curves.png}
+\caption{Grey = \texttt{main}, green = \texttt{reg}. Regularisation slows the fit of the training data
+(left), but the validation SI-SDR still peaks early (epoch 12) and then falls along the same line as
+\texttt{main} (middle).}
+\end{figure}
+
+\section{Results}
+\begin{table}[H]\centering\small
+\begin{tabular}{llrrr}\toprule
+Split & Measure & \texttt{main} (ep.\ 22) & \texttt{reg} (ep.\ 12) & difference \\\midrule
+Val & SI-SDR, 96 windows (dB) & $-0.15$ & $-0.18$ & $-0.03$ \\
+Val & correct talker, 96 & 76.0\,\% & 69.8\,\% & $-6.2$ \\
+Val & SI-SDR, 256 windows (dB) & $-1.24$ & \textcolor{g}{$-0.55$} & $+0.69$ \\
+Val & correct talker, 256 & 73.0\,\% & 72.3\,\% & $-0.7$ \\
+Val & continuous SI-SDR, 144 listens (dB) & $-1.05$ & \textcolor{g}{$-0.64$} & $+0.41$ \\
+Val & switch F1 / median lag & 0.43 / 1.39\,s & 0.42 / 1.45\,s & \\\midrule
+Test & SI-SDR, 96 windows (dB) & $-1.29$ & \textcolor{g}{$-0.65$} & $+0.64$ \\
+Test & correct talker, 96 & 65.6\,\% & 66.7\,\% & $+1.1$ \\
+Test & SI-SDR, 256 windows (dB) & $-2.47$ & \textcolor{g}{$-1.71$} & $+0.76$ \\
+Test & correct talker, 256 & 60.9\,\% & 60.2\,\% & $-0.7$ \\
+Test & continuous SI-SDR, 144 listens (dB) & $-1.80$ & \textcolor{g}{$-1.27$} & $+0.53$ \\
+Test & switch F1 / median lag & 0.39 / 1.52\,s & 0.38 / 1.46\,s & \\\midrule
+Stream & compute per 40\,ms chunk, p95 & 24.8\,ms & 25.1\,ms & \\
+Stream & stream vs.\ offline SI-SDR & 21.7--22.6\,dB & 27.4--28.4\,dB & \\\bottomrule
+\end{tabular}\end{table}
+
+\section{Does the model use the EEG?}
+\begin{figure}[H]\centering
+\includegraphics[width=0.9\linewidth]{figs/reg_test_bars.png}
+\caption{Test, 96 windows: matched EEG vs.\ EEG removed vs.\ EEG of another listen.}
+\end{figure}
+
+\begin{table}[H]\centering\small
+\begin{tabular}{lrrrr}\toprule
+Gain of matched EEG over no EEG & \multicolumn{2}{c}{SI-SDR (dB)} & \multicolumn{2}{c}{correct talker (points)} \\
+ & \texttt{main} & \texttt{reg} & \texttt{main} & \texttt{reg} \\\midrule
+Val, 96 & $+2.15$ & $+0.63$ & $+13.5$ & $+16.7$ \\
+Val, 256 & $+1.50$ & $+0.60$ & $+20.3$ & $+21.1$ \\
+Test, 96 & $+1.14$ & $-0.18$ & $+5.2$ & $+8.4$ \\
+Test, 256 & $+0.31$ & $-0.59$ & $+8.2$ & $+8.6$ \\\bottomrule
+\end{tabular}\end{table}
+
+\section{Conclusions}
+\begin{itemize}
+\item \textbf{SI-SDR improved on unseen data:} $+0.5$ to $+0.8$\,dB on test (96, 256 windows and
+continuous listens) and on the larger validation panels. On the 96-window validation panel used for
+model selection the two runs are equal.
+\item \textbf{Overfitting is not removed, only shifted:} validation still peaks early (epoch 12 instead of
+22) and then declines at the same rate.
+\item \textbf{Talker selection did not improve:} correct talker and switch F1 are the same as
+\texttt{main} within noise ($\pm1$ point on 256 windows).
+\item \textbf{The SI-SDR gain does not come from the EEG.} Condition dropout taught the model to produce
+a reasonable output with no EEG: without EEG, \texttt{reg} reaches $-0.47$\,dB on test (\texttt{main}
+$-2.43$\,dB), which is as good as with EEG. The EEG still decides \emph{which} talker is output
+(+8 points correct talker on test; shuffled EEG drops to chance), but most of the SI-SDR gain is better
+reconstruction quality, independent of attention.
+\item \textbf{Latency unchanged:} same network size; about 25\,ms of compute per 40\,ms chunk, so it
+still runs in real time.
+\end{itemize}
+
+\noindent\textbf{Recommendation:} keep \texttt{reg} as the better-sounding model, but report talker
+selection and the no-EEG control alongside SI-SDR. The two runs do not differ in decoding attention,
+so further gains must come from the EEG path (NODE\_V2 evidence), not from more regularisation of
+the generator.
+
+\section*{Files}
+\small\raggedright Results: \texttt{results/eeg\_diffusion/direct\_eeg\_flow/reg/} (\texttt{val\_best\_sisdr\_ema}, \texttt{test\_best\_sisdr\_ema}),
+\texttt{stream.json}. Checkpoint: \texttt{checkpoints/eeg\_diffusion/direct\_eeg\_flow/reg/best\_sisdr.pt}.
+Figures: \texttt{docs/make\_reg\_figs.py}.
+\end{document}

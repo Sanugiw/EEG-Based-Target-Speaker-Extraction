@@ -97,8 +97,9 @@ model (DistilHuBERT layers), frames pooled over the batch, temperatures $\tau\in
 \begin{figure}[H]
 \centering
 \includegraphics[width=\linewidth]{drift_diagram.pdf}
-\caption{Inference path (top) and training path (bottom). Blue = frozen; grey = trained, design unchanged
-(initialised from SoloSpeech v1); orange = new; red dashed = removed.}\label{fig:diagram}
+\caption{Inference path (top) and training path (bottom). Grey = unchanged from SoloSpeech v1 (frozen DAC and
+NODE\_V2; conditioner and uDiT keep their design and are initialised from it); green = changed, which is the diffusion
+part only (noise input, one-step generator, drifting-field loss); green dashed = removed (DDIM).}\label{fig:diagram}
 \end{figure}
 
 \textbf{Inference.} $z_m = \mathrm{LatentNorm}(\mathrm{DAC}_{\mathrm{enc}}(\text{mixture}))$,

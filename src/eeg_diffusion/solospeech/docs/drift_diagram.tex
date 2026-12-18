@@ -3,23 +3,22 @@
 \usepackage{xcolor}
 \usepackage{tikz}
 \usetikzlibrary{positioning,arrows.meta,fit,calc,backgrounds}
-\definecolor{cSame}{HTML}{E6E6E6}
-\definecolor{cFrz}{HTML}{C9E0FA}
-\definecolor{cNew}{HTML}{FCE3B0}
-\definecolor{cRem}{HTML}{C0392B}
+\definecolor{cSame}{HTML}{D9D9D9}
+\definecolor{cFrz}{HTML}{D9D9D9}
+\definecolor{cNew}{HTML}{B7E4B0}
+\definecolor{cRem}{HTML}{2E7D32}
 \begin{document}
 \begin{tikzpicture}[>=Stealth, font=\small,
   box/.style={draw, rounded corners, align=center, minimum height=12mm, minimum width=24mm},
   frz/.style={box, fill=cFrz}, same/.style={box, fill=cSame}, new/.style={box, fill=cNew, line width=0.9pt},
-  rem/.style={box, dashed, draw=cRem, text=cRem, fill=white},
+  rem/.style={box, dashed, draw=cRem, text=cRem, fill=cNew!40},
   sig/.style={align=center}, lab/.style={font=\scriptsize, fill=white, inner sep=1pt}]
 
 % ================= title + legend
 \node[font=\bfseries\large, anchor=west] at (-1.2, 10.6) {SoloSpeech + DriftSE: drifting model replaces DDIM (diffusion part only)};
-\node[frz, minimum width=10mm, minimum height=5mm] (l1) at (0,9.8) {}; \node[anchor=west] at (0.6,9.8) {frozen, unchanged};
-\node[same, minimum width=10mm, minimum height=5mm] (l2) at (4.4,9.8) {}; \node[anchor=west] at (5.0,9.8) {trained, unchanged design (init.\ from \texttt{proposed})};
-\node[new, minimum width=10mm, minimum height=5mm] (l3) at (12.4,9.8) {}; \node[anchor=west] at (13.0,9.8) {\textbf{new / changed}};
-\node[rem, minimum width=10mm, minimum height=5mm] (l4) at (16.4,9.8) {}; \node[anchor=west, text=cRem] at (17.0,9.8) {removed};
+\node[same, minimum width=10mm, minimum height=5mm] (l2) at (0,9.8) {}; \node[anchor=west] at (0.6,9.8) {unchanged from SoloSpeech v1 (\texttt{proposed}): encoders, conditioner, uDiT, decoder};
+\node[new, minimum width=10mm, minimum height=5mm] (l3) at (13.4,9.8) {}; \node[anchor=west] at (14.0,9.8) {\textbf{changed: diffusion part}};
+\node[rem, minimum width=10mm, minimum height=5mm] (l4) at (18.6,9.8) {}; \node[anchor=west, text=cRem] at (19.2,9.8) {removed};
 
 % ================= inference path
 \node[font=\bfseries, anchor=west] at (-1.2, 7.6) {Inference (1 network evaluation)};

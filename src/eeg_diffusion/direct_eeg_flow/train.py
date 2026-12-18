@@ -69,6 +69,10 @@ def load_configs(args):
         cfg["loss"]["waveform"] = False
     if args.memory:
         cfg["model"]["memory"] = args.memory
+    if getattr(args, "regularize", False):                   # the regularised recipe (see README)
+        cfg["model"].update(dropout=0.1, cond_dropout=0.1, cond_noise=0.1)
+        cfg["data"].update(talker_gain_db=3.0)
+        cfg["training"].update(weight_decay=0.05, epochs=80)
     return cfg, base
 
 
@@ -97,6 +101,12 @@ class Flow:
         m, y = self.fe.chart.norm(zm), self.fe.chart.norm(zy)
         u = y - m
         out = {}
+        mc = self.cfg["model"]
+        if self.model.training and mc.get("cond_noise", 0) > 0:
+            c = c + mc["cond_noise"] * c.std((1, 2), keepdim=True) * torch.randn_like(c)
+        if self.model.training and mc.get("cond_dropout", 0) > 0:
+            keep = (torch.rand(c.shape[0], device=c.device) >= mc["cond_dropout"]).float()
+            c, p = c * keep[:, None, None], p * keep[:, None]
         with torch.autocast("cuda", dtype=torch.bfloat16):
             h, a, _ = self.model.smoother(c, p)
             zeros = m.new_zeros(m.shape[0])
@@ -440,6 +450,8 @@ def main():
     ap.add_argument("--endpoint_only", action="store_true")
     ap.add_argument("--no_waveform", action="store_true")
     ap.add_argument("--memory", default=None, help="adaptive | bypass")
+    ap.add_argument("--regularize", action="store_true", help="dropout, EEG-condition dropout/noise, talker-gain "
+                    "augmentation, weight decay 0.05, 80-epoch schedule")
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = True
