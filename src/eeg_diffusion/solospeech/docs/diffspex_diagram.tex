@@ -1,0 +1,68 @@
+\documentclass[border=8pt]{standalone}
+\usepackage{amsmath,amssymb}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc}
+\definecolor{cSame}{HTML}{D9D9D9}
+\definecolor{cNew}{HTML}{B7E4B0}
+\definecolor{cRem}{HTML}{2E7D32}
+\begin{document}
+\begin{tikzpicture}[>=Stealth, font=\small,
+  box/.style={draw, rounded corners, align=center, minimum height=12mm, minimum width=24mm},
+  same/.style={box, fill=cSame}, new/.style={box, fill=cNew, line width=0.9pt},
+  rem/.style={box, dashed, draw=cRem, text=cRem, fill=cNew!40},
+  sig/.style={align=center}, lab/.style={font=\scriptsize, fill=white, inner sep=1pt}]
+
+% ---------------- title + legend
+\node[font=\bfseries\large, anchor=west] at (-1.2, 11.0) {SoloSpeech v1 + DiffSpEx SDE: score-based OUVE diffusion replaces DDIM (diffusion part only)};
+\node[same, minimum width=10mm, minimum height=5mm] at (0,10.2) {}; \node[anchor=west] at (0.6,10.2) {unchanged from SoloSpeech v1 (\texttt{proposed}): encoders, conditioner, uDiT, decoder};
+\node[new, minimum width=10mm, minimum height=5mm] at (13.4,10.2) {}; \node[anchor=west] at (14.0,10.2) {\textbf{changed: diffusion part}};
+\node[rem, minimum width=10mm, minimum height=5mm] at (18.8,10.2) {}; \node[anchor=west, text=cRem] at (19.4,10.2) {removed};
+
+% ---------------- inference
+\node[font=\bfseries, anchor=west] at (-1.2, 9.3) {Inference: predictor--corrector sampler, $N{=}30$ steps $\times$ 2 network evaluations};
+\node[sig] (mix) at (0, 6.3) {mixture\\$s_L+s_R$};
+\node[same] (enc) at (2.8, 6.3) {DAC encoder\\\textbf{frozen}};
+\node[same, minimum width=20mm] (ln) at (5.6, 6.3) {LatentNorm};
+\node[sig] (eeg) at (0, 3.9) {EEG\\62 ch};
+\node[same] (node) at (2.8, 3.9) {NODE\_V2 \textbf{frozen}\\$e$, ear, hazard};
+\node[same] (cond) at (5.9, 3.9) {conditioner\\resampler + MLP};
+\node[new, minimum width=30mm] (prior) at (11.4, 8.0) {prior $x_T = y + \sigma(1)\,z$\\(centred on the mixture)};
+\node[same, minimum height=30mm, minimum width=28mm] (udit) at (11.4, 5.1) {uDiT score net\\8 layers, 256-d\\13.8\,M, init.\ \texttt{proposed}\\$s_\theta = -\hat z_\theta/\sigma(t)$};
+\node[new, minimum width=46mm, minimum height=22mm] (pc) at (16.6, 5.1)
+ {\textbf{for} $t = 1 \to 0.03$ (step $\Delta t = 1/N$):\\[2pt]
+  predictor (reverse Euler--Maruyama):\\
+  $x \leftarrow x - [\gamma(y{-}x) - g(t)^2 s_\theta]\Delta t + g(t)\sqrt{\Delta t}\,z$\\[2pt]
+  corrector (annealed Langevin, $r{=}0.5$):\\
+  $\epsilon = 2(r\sigma(t))^2,\ x \leftarrow x + \epsilon s_\theta + \sqrt{2\epsilon}\,z$};
+\node[same] (dec) at (21.6, 5.1) {RVQ (12) +\\DAC decoder\\\textbf{frozen}};
+\node[sig] (out) at (23.9, 5.1) {attended\\talker};
+\node[rem, minimum width=30mm] (ddim) at (16.6, 8.0) {DDIM, 20 steps, $v$-pred.\\(removed)};
+\draw[->] (mix) -- (enc); \draw[->] (enc) -- (ln);
+\draw[->] (ln.east) -- node[lab, above]{$y = z_m$} (udit.west |- ln.east);
+\draw[->] (ln.north) |- node[lab, pos=0.75, above]{$y$} (prior.west);
+\draw[->] (eeg) -- (node); \draw[->] (node) -- (cond);
+\draw[->] (cond.east) -- node[lab, above]{$C$ (cross-attn)} (udit.west |- cond.east);
+\draw[->] (prior) -- node[lab, right]{$x$} (udit);
+\draw[<->] (udit) -- node[lab, above]{$s_\theta$} node[lab, below]{$x$} (pc);
+\draw[->] (pc) -- node[lab, above]{$\hat x_0$} (dec); \draw[->] (dec) -- (out);
+
+% ---------------- training
+\node[font=\bfseries, anchor=west] at (-1.2, 1.9) {Training: denoising score matching (replaces the $v$-prediction loss)};
+\node[sig] (tgt) at (0, 0.2) {attended\\target};
+\node[same] (enc2) at (2.8, 0.2) {DAC encoder\\\textbf{frozen}};
+\node[same, minimum width=20mm] (ln2) at (5.6, 0.2) {LatentNorm};
+\node[new, minimum width=60mm, minimum height=20mm] (fwd) at (11.4, 0.2)
+ {OUVE forward SDE\ \ $dx_t = \gamma(y - x_t)dt + g(t)dw$\\[2pt]
+  $\mu = e^{-\gamma t}x_0 + (1-e^{-\gamma t})\,y$\\
+  $x_t = \mu + \sigma(t)\,z,\quad t\sim\mathcal U[0.03,1],\ z\sim\mathcal N(0,I)$\\[2pt]
+  \scriptsize $\gamma{=}2,\ \sigma_{\min}{=}0.05,\ \sigma_{\max}{=}1.0$ (paper 0.5)};
+\node[new, minimum width=40mm, minimum height=20mm] (loss) at (18.6, 0.2)
+ {$\mathcal L = \big\lVert s_\theta(x_t, y, t, C) + z/\sigma(t)\big\rVert^2$\\[2pt]
+  \scriptsize $= \lVert \hat z_\theta - z\rVert^2/\sigma(t)^2$\\ \scriptsize (DiffSpEx eq.\ 11)};
+\draw[->] (tgt) -- (enc2); \draw[->] (enc2) -- (ln2);
+\draw[->] (ln2) -- node[lab, above]{$x_0$} (fwd);
+\draw[->] (fwd) -- node[lab, above]{$x_t$ to uDiT} (loss);
+\draw[->, dashed] (loss.north) |- node[lab, pos=0.75, above]{update uDiT + conditioner} (13.6, 2.6) -| ([xshift=8mm]udit.south);
+\end{tikzpicture}
+\end{document}

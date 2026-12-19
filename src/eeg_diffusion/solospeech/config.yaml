@@ -62,3 +62,11 @@ training:
   periodic_every: 10
   keep_periodic: 2          # disk: only the newest periodic checkpoints are kept
   num_workers: 4
+
+sde:                        # DiffSpEx OUVE score SDE (generator: sde); see sde.py
+  gamma: 2.0
+  sigma_min: 0.05
+  sigma_max: 1.0            # paper 0.5 (STFT in [0,1]); our latents are unit-variance
+  t_eps: 0.03
+  snr: 0.5                  # annealed Langevin corrector r
+  steps: 30                 # predictor-corrector steps (2 network evaluations each)

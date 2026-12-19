@@ -32,6 +32,7 @@ from .metrics import si_sdr_torch
 from .model import Extractor
 from .w2v import make_codec, stats_path
 from .drift import DriftExtractor
+from .sde import SDEExtractor
 
 HIST_COLS = ["epoch", "step", "train_loss", "val_loss", "val_sisdr", "val_sisdri", "val_select", "lr", "sec",
              "max_mem_gb", "batch", "accum"]
@@ -87,7 +88,13 @@ class Trainer:
         if args.cond:
             cfg["model"]["cond"] = args.cond
         if args.generator and args.generator != "ddim":
-            cfg["model"]["generator"] = args.generator   # ddim (default) | drift (one-step drifting model)
+            cfg["model"]["generator"] = args.generator   # ddim (default) | drift | sde (DiffSpEx OUVE score SDE)
+        if cfg["model"].get("generator") == "sde":
+            cfg["diffusion"]["sampler"] = "pc_ouve"
+            cfg["diffusion"]["num_inference_steps"] = cfg["sde"]["steps"]
+        if args.regularize:                              # overfitting controls (see sde.py / README)
+            cfg["regularization"] = dict(cond_dropout=0.05, cond_noise=0.1)
+            cfg["training"].update(weight_decay=0.05, epochs=args.epochs or 100)
         if args.speech and args.speech != "dac":
             cfg["model"]["speech"] = args.speech       # speech encoders: dac (default) | w2v (+ bridge to DAC)
         tr = cfg["training"]
@@ -126,7 +133,7 @@ class Trainer:
         torch.manual_seed(tr["seed"])
         self.dac = make_codec(cfg, self.device)
         self.dac_digest = param_digest(self.dac.dac)
-        Model = DriftExtractor if cfg["model"].get("generator", "ddim") == "drift" else Extractor
+        Model = dict(drift=DriftExtractor, sde=SDEExtractor).get(cfg["model"].get("generator", "ddim"), Extractor)
         self.model = Model(cfg, self.stats).to(self.device)
         if args.init:                                             # start from trained weights (EMA of a run)
             ck = torch.load(ROOT / args.init, map_location="cpu", weights_only=False)
@@ -397,7 +404,8 @@ def main():
     ap.add_argument("--config", default=None)
     ap.add_argument("--cond", default=None)
     ap.add_argument("--speech", default=None, help="dac | w2v")
-    ap.add_argument("--generator", default=None, help="ddim | drift")
+    ap.add_argument("--generator", default=None, help="ddim | drift | sde")
+    ap.add_argument("--regularize", action="store_true", help="EEG-condition dropout/noise, weight decay 0.05")
     ap.add_argument("--init", default=None, help="checkpoint whose EMA weights initialise the model")
     ap.add_argument("--run_id", default=None)
     ap.add_argument("--resume", default="auto")
