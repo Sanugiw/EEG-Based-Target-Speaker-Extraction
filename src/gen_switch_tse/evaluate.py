@@ -248,7 +248,7 @@ class Acoustic:
             distinct = (a[:, 0] * a[:, 1]).sum(-1) < C.MEM_DISTINCT
             if distinct.any():
                 zc = encode(self.dac, self.norm, yc.reshape(2 * B, W)).view(B, 2, -1, C.LATENT_DIM)
-                for i in torch.flatnonzero(distinct).tolist():
+                for i in torch.nonzero(distinct).flatten().tolist():
                     v = (1 - C.MEM_RHO) * self.e[i] + C.MEM_RHO * a[i]
                     self.e[i] = torch.nn.functional.normalize(v, dim=-1)
                     self.push(i, zc[i, :, -C.CODEC_RATE:] if k >= 0 else zc[i])

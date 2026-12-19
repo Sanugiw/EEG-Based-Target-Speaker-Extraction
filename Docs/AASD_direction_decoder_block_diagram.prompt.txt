@@ -1,0 +1,15 @@
+Use case: infographic-diagram. Create one clean scientific block diagram image to place in a PowerPoint research presentation. Make it very wide landscape 16:9 with a pure white background, large legible dark navy sans-serif text, thin slate blue arrows, pale blue or pale gray flat boxes, a subtle teal output block, and one amber dashed optional branch. No icons, illustrations, shadows, gradients, extra labels, standalone performance badges, or watermark. Align the grid carefully with generous padding. Render the supplied labels verbatim.
+
+Title upper left: "EEG-only attention direction decoder"
+Subtitle below the title: "69.35% accuracy on held-out mixtures at 2 s scoring"
+
+Use precisely seven blocks in this layout. The primary sequence runs horizontally. An auxiliary waveform block sits above the second column. The learned blend sits underneath the gap between decoder and confidence rule.
+Far left: "EEG input" with second line "62 channels at 128 Hz".
+Second column, main block: "Two-scale EEG encoder" with lines "Latest 2 s + up to three earlier 2 s blocks" and "Waveform CNN + band power".
+Second column, auxiliary block above the encoder: "Latest 1 s waveform CNN".
+Third column: "Endpoint GRU readouts" with two lines "Left/right score" and "Separate switch cue".
+Fourth column: "Confidence rule" with line "Confirm weak changes".
+Far right: "Left or right" with lines "First output at 2 s" and "Updates every 1 s".
+Below the main sequence: "Learned recent-EEG blend" with line "Optional path used in the 69.35% run".
+
+Draw solid right-pointing arrows from the EEG input to the two-scale encoder, to the endpoint GRU readouts, to the confidence rule, to the left or right output. Also draw two solid orthogonal arrows to show the EEG input feeds the upper latest 1 s CNN block, which feeds the endpoint GRU readouts. The optional amber branch takes inputs from the latest 1 s CNN and the endpoint GRU readouts and sends an amber dashed arrow to the confidence rule. Give the connectors enough room to avoid collisions with text. All arrowheads must point to receiving blocks. Ensure exact grammar, balanced spacing, and no duplicate blocks.

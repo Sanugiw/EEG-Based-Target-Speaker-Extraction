@@ -1,0 +1,582 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\setlist{itemsep=2pt,topsep=2pt}
+\sloppy
+
+\tikzset{
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=9mm, inner sep=4pt, font=\small},
+  frozen/.style={box, fill=gray!15},
+  learned/.style={box, fill=blue!12},
+  plain/.style={box, fill=white},
+  arr/.style={-{Stealth[length=2.2mm]}, thick},
+  lab/.style={font=\scriptsize, fill=white, inner sep=1pt},
+}
+
+\title{Two EEG-guided speech extraction models, explained simply\\[2pt]
+\large \code{eeg\_diffusion} (Model 1) and \code{switch\_tse} (Model 2) on the AASD dataset}
+\author{AASD project, reference notes}
+\date{8 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+These notes explain, in plain language, the two EEG-guided target speaker extraction models in this
+repository: \code{src/eeg\_diffusion/solospeech} (Model 1), where the EEG steers a diffusion model directly,
+and \code{src/switch\_tse} (Model 2), where an explicit stay/switch loop decides whose voice to extract.
+They cover the shared building blocks, how each model runs step by step, how each is trained, the results so
+far, a side-by-side comparison and answers to common questions. More detailed sources:
+\code{src/eeg\_diffusion/docs/encoders.pdf}, \code{Docs/TSE\_switching\_module.docx} and each folder's README.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section{The task}
+
+Two people talk at the same time. Call them \textbf{Anna} and \textbf{Ben}. A listener hears both, pays
+attention to one of them, and switches between them about 5 times per minute. We record the listener's brain
+activity (62-channel EEG).
+
+\textbf{Goal:} from the \textbf{mono mixture} (Anna + Ben in one channel) and the \textbf{EEG}, play back
+\textbf{only the voice the listener is attending to}, and follow them when they switch.
+
+What makes it hard:
+\begin{itemize}
+  \item The mixture is mono, so there is no ``left'' or ``right'' in the audio, only two voices.
+  \item The EEG is a weak, noisy signal. On its own it says which talker is attended only slightly better than chance.
+  \item At test time no clean recording of either talker is available.
+\end{itemize}
+
+%=====================================================================
+\section{The shared building blocks}
+
+Both models are built from the same pretrained parts. Most of them are frozen (not trained further).
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l L L L l@{}}
+\toprule
+Block & What goes in & What comes out & Job, in plain words & Trained here? \\
+\midrule
+\textbf{NODE\_V2} (EEG encoder) & 62-channel EEG, 128\,Hz &
+  $e(t)$: 64 numbers, 64 times per second; $h(t)$: ``is attention switching now?'' (hazard);
+  ear: ``left or right ear?'' (side-aware version only) &
+  Reads the brain & No (frozen) \\
+\addlinespace
+\textbf{DAC} (audio codec) & 16\,kHz audio & 1024 numbers, 50 times per second (``latents'') &
+  Encoder: audio to compact numbers. Decoder: numbers back to audio. It cannot separate voices by itself. &
+  No (frozen) \\
+\addlinespace
+\textbf{ECAPA-TDNN} (speaker model) & 3\,s of audio & one list of 192 numbers (a ``voice photo'') &
+  Describes \emph{who} is speaking. It cannot make sound. & No (frozen) \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+All parts are \textbf{causal} (they use only the past), so a live, streaming system is possible in principle.
+
+\subsection{Side-blind vs.\ side-aware NODE\_V2}
+
+NODE\_V2 comes in two versions:
+\begin{itemize}
+  \item \textbf{Side-blind} (default): trained so it cannot tell left from right. During training,
+    (1) the two talker streams are randomly swapped half the time, with the labels flipped to match, and
+    (2) the EEG hemispheres are randomly mirrored half the time. It can say \emph{when} attention moves,
+    but not \emph{to which side}.
+  \item \textbf{Side-aware} (\code{--side aware}): no swapping or mirroring, plus an extra \textbf{ear head}
+    that outputs $P(\text{attending right ear})$. It scores better (gate accuracy 66.9\,\% vs.\ 54.7\,\%), but
+    part of that gain may come from eye or motor signals. A mono mixture also has no sides, so ``right ear''
+    does not directly name a voice.
+\end{itemize}
+
+\textbf{Model 1 uses the side-aware version. Model 2 uses the side-blind version.}
+
+%=====================================================================
+\section{Model 1: \code{eeg\_diffusion} (the brain steers a diffusion model directly)}
+
+\subsection{The idea in one sentence}
+
+Feed the EEG signals straight into a diffusion transformer and let it \textbf{learn by itself} which voice in
+the mixture to keep. It works on \textbf{4-second windows} (200 DAC frames).
+
+\begin{figure}[h]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[node distance=7mm and 9mm]
+  \node[plain]   (eeg)  {EEG\\62 ch, 128 Hz};
+  \node[frozen,  right=of eeg]  (node) {NODE\_V2\\(frozen, side-aware)};
+  \node[learned, right=of node] (cond) {Conditioner\\$256{+}1{+}1 \to 256$};
+  \node[plain,   below=14mm of eeg]  (mix)  {Mixture\\16 kHz};
+  \node[frozen,  below=14mm of node] (enc)  {DAC encoder\\(frozen)};
+  \node[learned, below=14mm of cond] (udit) {uDiT denoiser\\20 steps};
+  \node[plain,   below=9mm of udit]  (noise) {pure random noise};
+  \node[frozen,  right=of udit] (dec) {DAC decoder\\(frozen)};
+  \node[plain,   right=of dec]  (out) {attended\\voice};
+  \draw[arr] (eeg) -- (node);
+  \draw[arr] (node) -- node[lab, above=1pt] {$e$, ear, haz} (cond);
+  \draw[arr] (cond) -- node[lab, right=1pt] {condition tokens} (udit);
+  \draw[arr] (mix) -- (enc);
+  \draw[arr] (enc) -- node[lab, above=1pt] {mixture latent} (udit);
+  \draw[arr] (noise) -- (udit);
+  \draw[arr] (udit) -- node[lab, above=1pt] {clean latent} (dec);
+  \draw[arr] (dec) -- (out);
+\end{tikzpicture}}
+\caption{Model 1. Grey: frozen pretrained parts. Blue: trained parts.}
+\end{figure}
+
+\subsection{Step by step}
+
+\begin{enumerate}
+  \item \textbf{Read the brain.} NODE\_V2 gives, for every EEG frame (64 per second), 66 numbers:
+    $e(t)$ (64) + ear logit (1) + hazard logit (1).
+  \item \textbf{Read the mixture.} The DAC encoder turns 4\,s of the mixture into 200 frames of 1024 numbers each.
+  \item \textbf{The conditioner turns the brain signals into one token per audio frame.}
+    This is where ``$256+1+1$'' comes from (Table~\ref{tab:cond}).
+  \item \textbf{Start from pure noise.} The target (the attended voice's DAC latent) is unknown, so the model
+    starts with random numbers.
+  \item \textbf{Clean up the noise in 20 steps} with the uDiT (Section~\ref{sec:udit}).
+  \item \textbf{Decode.} The final latent goes through the DAC decoder and becomes the attended voice.
+\end{enumerate}
+
+\subsection{The conditioner in detail}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabularx}{\linewidth}{@{}l l L l@{}}
+\toprule
+Ingredient & Starts as & What is done to it & Ends as \\
+\midrule
+$e(t)$  & 64 numbers at 64\,Hz & learned \textbf{resampler}: causal convolutions, rate change 64 $\to$ 50\,Hz,
+  widened to 256 & \textbf{256} numbers at 50\,Hz \\
+ear     & 1 number at 64\,Hz & sigmoid gives $P(\text{right ear})$; for each audio frame take the latest
+  finished EEG frame & \textbf{1} number at 50\,Hz \\
+hazard  & 1 number at 64\,Hz & sigmoid gives $P(\text{switch})$; same frame picking & \textbf{1} number at 50\,Hz \\
+\bottomrule
+\end{tabularx}
+\caption{The three ingredients of the condition token.}
+\label{tab:cond}
+\end{table}
+
+The three are joined side by side (\textbf{258} numbers), then a small learned network
+($258 \to 256 \to 256$) mixes them into \textbf{one 256-number condition token per audio frame}.
+The model also gets 1\,s of earlier EEG as history, so the resampler is already warmed up when the window starts.
+
+Why the sizes differ: $e(t)$ is a rich 64-number summary and gets 256 slots so learned layers can reshape it;
+ear and hazard are single probabilities, so one slot each is enough. Every \code{cond} mode ends at 256 numbers
+per frame, so the rest of the model never changes between runs.
+
+\paragraph{Frame picking example.} There are more EEG frames per second (64) than audio frames (50), so now and
+then an EEG frame is skipped:
+\begin{center}
+\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Audio frame $m$ & 0 & 1 & 2 & 3 & 4 & \dots \\
+EEG frame used  & 0 & 1 & 2 & 4 & 5 & \dots \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{The uDiT denoiser}
+\label{sec:udit}
+
+A transformer with 8 blocks, width 256 and 8 attention heads. At each of the 20 steps it receives the current
+noisy guess placed side by side with the mixture latent, the step number (how noisy the guess still is), and
+the EEG condition tokens. Each block does three things:
+\begin{enumerate}
+  \item \textbf{Self-attention:} the audio frames look at each other across the 4\,s.
+  \item \textbf{Cross-attention to the EEG tokens:} each audio frame looks at the brain information.
+    \emph{This is where the brain steers which voice to keep.} Audio frame $n$ lines up with EEG token $n$ on
+    the same 50\,Hz grid.
+  \item \textbf{A feed-forward layer} (MLP).
+\end{enumerate}
+The step number scales and shifts the inside of each block (adaLN). The first 4 blocks pass shortcuts to the
+last 4 blocks (long skip connections, as in a U-Net).
+
+\subsection{Training}
+
+\begin{itemize}
+  \item Take the clean latent of the talker who was \textbf{actually attended} (from the 179/184 markers).
+  \item Add a random amount of noise and train the uDiT to predict the ``velocity'' (a mix of the noise and the
+    clean signal). The loss is mean squared error.
+  \item Half of the training windows contain an attention switch, so the model must learn to change voice
+    mid-window.
+  \item Trained: resampler, conditioner MLP, uDiT. Frozen: NODE\_V2, DAC.
+\end{itemize}
+
+\subsection{The comparison runs (\code{cond} setting)}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l L L@{}}
+\toprule
+\code{cond} & What the model gets & Purpose \\
+\midrule
+\code{none}      & no EEG (one learned token repeated) & lower bound \\
+\code{e}         & $e(t)$ & does the brain embedding help? \\
+\code{e\_ear}    & $e(t)$ + $P(\text{right ear})$ & does the ear help? \\
+\code{e\_ear\_haz} & $e(t)$ + $P(\text{right ear})$ + $P(\text{switch})$ & \textbf{proposed model} \\
+\code{oracle}    & voice embedding of the true attended talker & upper bound \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{Things to keep in mind}
+
+\begin{itemize}
+  \item \textbf{$e(t)$ alone may not be enough.} In NODE\_V2's own test, a model that let the mixture attend to
+    $e(t)$ scored 50.6\,\% (chance level), the same as without EEG.
+  \item \textbf{The ear signal may work through dataset shortcuts.} In \code{mix\_001}--\code{030} the male is
+    always on the left, in \code{031}--\code{060} the female is. The left talker is louder in 49 of 60 stimuli.
+    If \code{e\_ear} beats \code{e}, check with a shuffled-EEG control that the gain really comes from the brain.
+  \item \textbf{Not fully streaming yet.} NODE\_V2 and the resampler are causal, but the uDiT looks at the whole
+    4\,s window.
+  \item \textbf{Status (8 December 2026):} only the \code{overfit8} and \code{smoke} runs exist; the real
+    ablations have not been trained.
+\end{itemize}
+
+%=====================================================================
+\section{Model 2: \code{switch\_tse} (an explicit stay/switch loop)}
+
+\subsection{The idea in one sentence}
+
+Pick one voice, extract it, and keep asking the brain ``are you still listening to this one?''. If the answer is
+clearly ``no'', swap to the other voice. If unsure, play the mixture.
+
+\subsection{The helpers}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l L@{}}
+\toprule
+Helper & Real name & Job \\
+\midrule
+The Extractor    & flow-matching \textbf{generator} & given a voice photo, pulls that one voice out of the mixture \\
+The Photographer & \textbf{ECAPA} & makes voice photos (192 numbers) \\
+The Brain Reader & \textbf{NODE\_V2} (side-blind) + its \textbf{matcher} &
+  ``which voice does the brain follow?'' (from $e(t)$) and ``did attention just jump?'' ($h(t)$) \\
+The Decider      & \textbf{stay/switch filter} & keeps one number, $P(\text{other})$ = probability that the
+  listener moved to the other voice, and decides when to swap \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The generator and ECAPA are \textbf{different models}: ECAPA only \emph{describes} a voice; the generator
+\emph{produces} the voice. The generator \textbf{never sees the EEG}. The EEG only decides which voice photo the
+generator gets.
+
+\begin{figure}[h]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[node distance=8mm and 10mm]
+  \node[plain]   (mix)  {Mixture $x$};
+  \node[learned, right=of mix]  (gen)  {Generator\\(flow matching\\on DAC latents)};
+  \node[plain,   right=of gen]  (sc)   {extracted\\voice $s_c$};
+  \node[plain,   right=of sc]   (gate) {Confidence gate\\$(1-w)\,x + w\,s_c$};
+  \node[plain,   right=of gate] (out)  {Heard\\output};
+  \node[frozen,  below=16mm of sc]   (ev)   {Split: $s_c$ and $x - s_c$\\ECAPA photos $a$, $b$\\NODE\_V2 margin $m$};
+  \node[learned, below=16mm of gate] (filt) {Stay/switch filter\\$P(\text{other})$};
+  \node[plain,   below=16mm of gen]  (mem)  {Talker memory\\(voice photo)};
+  \node[frozen,  below=16mm of out]  (haz)  {NODE\_V2\\hazard $h(t)$};
+  \draw[arr] (mix) -- (gen);
+  \draw[arr] (gen) -- (sc);
+  \draw[arr] (sc) -- (gate);
+  \draw[arr] (gate) -- (out);
+  \draw[arr] (mix.north) -- ++(0,6mm) -| node[lab, pos=0.25, above=1pt] {real mixture} (gate.north);
+  \draw[arr] (sc) -- node[lab, right=1pt] {feedback} (ev);
+  \draw[arr] (ev) -- node[lab, above=1pt] {$m$, $a$, $b$} (filt);
+  \draw[arr] (haz) -- (filt);
+  \draw[arr] (filt) -- node[lab, right=1pt] {sets $w$} (gate);
+  \draw[arr] (filt.south) -- ++(0,-7mm) -| node[lab, pos=0.25, below=1pt] {keep, or swap to $b$} (mem.south);
+  \draw[arr] (mem) -- node[lab, right=1pt] {photo} (gen);
+\end{tikzpicture}}
+\caption{Model 2: a loop that runs once per second. Grey: frozen pretrained parts. Blue: trained parts.}
+\end{figure}
+
+\subsection{Step by step at inference}
+
+\paragraph{Before the loop (once per trial).}
+\begin{enumerate}
+  \item NODE\_V2 reads the whole trial's EEG and gives $e(t)$ and $h(t)$. It is causal, so this equals running
+    it live.
+  \item For the first \textbf{4\,s} the listener hears the plain mixture (warm-up; not scored).
+  \item \textbf{First voice photo:} ECAPA photographs the \textbf{mixture} at 1--4\,s. The photo usually looks
+    more like one of the two voices. Which one is close to a coin flip; the loop must correct it if it is wrong.
+  \item The Decider starts at ``don't know'': $P(\text{other}) = 0.5$.
+\end{enumerate}
+
+\paragraph{The loop, once per second.} Example: the block that produces 10--11\,s.
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l L@{}}
+\toprule
+Step & Who & What happens \\
+\midrule
+1. Extract & Generator & Takes the mixture from 7--11\,s and the current voice photo; keeps only the newest
+  second (10--11\,s) of its output, with a 50\,ms cross-fade. \\
+2. Split & --- & output = ``my voice'' (e.g.\ Anna); mixture $-$ output = ``the other voice'' (Ben). \\
+3. Photograph & ECAPA & Photos of the last 3\,s: $a$ = my voice, $b$ = the other voice. \\
+4. Ask the brain & NODE\_V2 matcher & 4 times, every 0.25\,s: compares $e(t)$ with the speech of both parts over
+  the last 2\,s and gives the margin $m$. Positive: the brain follows my voice. Negative: it follows the other
+  voice. \\
+5. Decide & Filter & 4 times: updates $P(\text{other})$ from three clues: time since the last switch (people
+  stay about 10\,s on average), the hazard $h(t)$, and the margin $m$. \\
+6. Act & Loop & If $P(\text{other}) > \theta$ and the last switch is long enough ago: \textbf{swap the photo to
+  $b$}, flip $P(\text{other})$ to $1 - P(\text{other})$, pause photo updates for 2\,s. Otherwise update the photo
+  gently: 70\,\% old + 30\,\% $a$. \\
+7. Gate & Gate & $w = \max(0,\, 1 - 2\,P(\text{other}))^{\gamma}$. Heard output $= (1-w)\times\text{mixture} +
+  w \times \text{extracted voice}$. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The new photo is used from the \textbf{next} second on.
+
+\paragraph{Why ``unsure $\to$ play the mixture''.} Playing the wrong voice is worse than playing both. With the
+mixture the listener can still hear the person they want.
+
+\paragraph{Why steps 2--4 always use the pure extracted voice, not the gated output.} If they used the gated
+output, an unsure moment would make the output equal to the mixture, the ``other voice'' would be silent, and the
+loop would have nothing to compare.
+
+\paragraph{Timing.} About 1\,s delay (the audio for 10--11\,s is produced at 11\,s). A switch is detected a few
+seconds after it happens at best.
+
+\subsection{Worked example}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l L@{}}
+\toprule
+Time & Listener & System \\
+\midrule
+0--4\,s   & listens to Anna & plays the mixture (warm-up) \\
+4\,s      & listens to Anna & first photo happens to look like Anna, so it extracts Anna \\
+5--19\,s  & listens to Anna & brain matches Anna, no jump: keeps Anna, plays her clearly \\
+20\,s     & \textbf{switches to Ben} & hazard rises (``attention jumped'') \\
+21--23\,s & listens to Ben & margin turns negative; $P(\text{other})$ climbs toward 0.5, so the output fades
+  toward the mixture \\
+about 24\,s & listens to Ben & $P(\text{other})$ passes $\theta$: \textbf{swap the photo to Ben} \\
+25\,s on  & listens to Ben & extracts Ben \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{Inside the generator}
+
+The generator is a \textbf{transformer} (8 blocks, width 512, 8 heads) that works on DAC latents with
+\textbf{flow matching}.
+\begin{enumerate}
+  \item \textbf{Start point:} the \textbf{mixture} latent plus a little noise (not pure noise). The answer is
+    already inside the mixture; the model only has to remove the other voice.
+  \item \textbf{8 small steps:} at each step the network looks at the current guess, the mixture, the step number
+    and the voice photo, and outputs a direction (``change each frame this much to get closer to the target
+    voice''). The model takes $1/8$ of that step.
+  \item \textbf{Decode} with the DAC decoder.
+\end{enumerate}
+
+Inside the network:
+\begin{itemize}
+  \item \textbf{Input:} current guess (1024) and mixture (1024) side by side, shrunk to 512 per frame, plus a
+    time-position pattern.
+  \item \textbf{8 blocks}, each: \textbf{self-attention} (frames look at each other to follow one voice through
+    the 4\,s), then an \textbf{MLP} (each frame processes what it gathered).
+  \item \textbf{Control signal (``knobs'', adaLN):} step number + voice photo, combined into one 512-number vector
+    that scales and shifts every block. This is how the photo steers the network. It is \textbf{one photo for the
+    whole 4\,s}.
+  \item \textbf{Output:} back to 1024 numbers per frame: the direction to move.
+\end{itemize}
+
+\paragraph{Guidance $w$.} During training the photo is dropped 15\,\% of the time and the target is then the
+mixture, so the model can make two predictions: ``with photo'' (toward the voice) and ``without photo'' (toward the
+mixture). The step taken is
+\[
+  \text{direction} = \text{without} + w \times (\text{with} - \text{without}).
+\]
+
+\begin{center}
+\small
+\begin{tabular}{@{}l l r r@{}}
+\toprule
+$w$ & Result & Correct talker & SI-SDRi \\
+\midrule
+0   & the mixture & 49.8\,\% & $-2.26$\,dB \\
+0.5 & halfway & 80.4\,\% & $-0.59$\,dB \\
+\textbf{1} & \textbf{the target voice} & \textbf{99.6\,\%} & $\mathbf{-0.51}$\,\textbf{dB} \\
+1.5 & over-pushed, distorted & 99.6\,\% & $-4.45$\,dB \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+In the closed loop the generator runs at $w = 1$. The ``unsure $\to$ mixture'' blend is done outside, with the
+\textbf{real} mixture, because the generator's own $w = 0$ output is 2.3\,dB worse than the real mixture.
+
+\subsection{Training (three stages)}
+
+\begin{enumerate}
+  \item \textbf{Stage B, generator (no EEG).} Random 4\,s pieces, random target talker. The photo is that talker's
+    ECAPA embedding from \textbf{another part} of the same stimulus, deliberately spoiled with up to 30\,\% of the
+    other talker's photo plus a little noise, to mimic the imperfect self-made photos at test time. Random
+    loudness $\pm 6$\,dB. 15\,\% of the time: no photo, target = the mixture.
+  \item \textbf{Switch filter.} Fitted with the true switch times on the \textbf{validation listens only}, which
+    NODE\_V2 never saw, so the filter does not over-trust a margin the encoder has memorised (the mistake SGAD made).
+  \item \textbf{Stage C, joint fine-tune} at a low learning rate (planned).
+\end{enumerate}
+
+\subsection{Results so far (test set, 144 listens)}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}L l L@{}}
+\toprule
+Test & Result & Meaning \\
+\midrule
+Generator with the \textbf{correct} photo & 99.6\,\% correct, $-0.51$\,dB SI-SDRi &
+  picks the right voice; sound quality still low \\
+Switching with a \textbf{perfect} extractor (clean talkers) & 51.6\,\% memory acc., $+0.23$\,dB gated &
+  the hazard helps a little; the margin is too weak \\
+\textbf{Full loop, hard} ($w = 1$) & 49.1\,\% correct, $-7.81$\,dB &
+  at chance: 0.3 swaps per trial vs.\ 5.1 true switches \\
+\textbf{Full loop, gated} & $-0.22$\,dB & the gate protected the listener (mean $w = 0.15$) \\
+Full loop with the \textbf{true} photo (upper bound) & 96.4\,\% correct, $-0.95$\,dB &
+  even perfect switching is limited by the generator \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The filter learned to trust the \textbf{hazard} (weight 1.78) and to almost ignore the \textbf{margin} (weight
+shrank from 2.4 to 0.45).
+
+\textbf{Main limits:} (1) the brain matcher (``which voice?'') is too weak, about 55\,\% on 2\,s windows; with a
+stronger matcher (FCTNet from SGAD) the same filter reached 61.8\,\% and $+1.27$\,dB. (2) The generator's sound
+quality.
+
+%=====================================================================
+\section{The two models side by side}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l L L@{}}
+\toprule
+ & Model 1: \code{eeg\_diffusion} & Model 2: \code{switch\_tse} \\
+\midrule
+Main idea & EEG steers the generator directly & an explicit loop decides whose voice to extract \\
+Who decides ``which voice'' & the model itself, implicitly & the stay/switch filter, explicitly \\
+NODE\_V2 version & \textbf{side-aware} (\code{convside\_s0\_fs}) & \textbf{side-blind} (\code{conv\_s0\_fs}) \\
+EEG signals used & $e(t)$, ear, hazard & $e(t)$ (through the matcher margin), hazard \\
+Generator sees EEG? & \textbf{yes}, cross-attention to EEG tokens & \textbf{no}, only a voice photo \\
+How the condition enters & cross-attention, one token per frame & adaLN ``knobs'', one photo per 4\,s window \\
+Generator & uDiT, diffusion (v-prediction) & transformer, flow matching \\
+Starts from & pure noise & mixture + a little noise \\
+Steps at inference & 20 (DDIM) & 8 (Euler) \\
+Width / blocks & 256 / 8 (with long skips) & 512 / 8 \\
+Audio space & DAC latents & DAC latents \\
+Uses ECAPA & only for the \code{oracle} upper bound & yes, for the voice photos \\
+Fallback when unsure & none built in & plays the real mixture \\
+Clean speech at test time & none & none \\
+Streaming & causal EEG side; uDiT sees the whole 4\,s window & 1\,s blocks, about 1\,s delay \\
+Status & ablations not trained yet & end-to-end results available \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+%=====================================================================
+\section{Common questions}
+
+\paragraph{Does either model need clean speech of the talkers at test time?}
+No. Clean speech is used only in training (as targets, and for the photos in \code{switch\_tse} Stage B) and in
+diagnostic upper bounds. \code{switch\_tse} starts from a photo of the mixture itself. (The older \code{flowtse}
+and \code{diffusion} folders do need a clean 4\,s enrollment clip.)
+
+\paragraph{NODE\_V2 was trained with clean speech of both talkers. How can it help with a mixture?}
+Clean speech is only the \emph{teacher} that shapes $e(t)$. The encoder itself reads only EEG. At test time
+something else must link $e(t)$ to one voice in the mixture: in \code{switch\_tse} the loop makes its own two
+streams (output and remainder) and compares $e(t)$ with each; in \code{eeg\_diffusion} the diffusion model must
+learn that link.
+
+\paragraph{Is the generator the same as ECAPA?}
+No. ECAPA turns a voice into 192 numbers (a description). The generator turns mixture + description into audio.
+
+\paragraph{Would a 256-dimensional $e(t)$ help?}
+Probably not. The conditioner already widens $e(t)$ to 256; NODE\_V2's whole internal width is 64, and $e(t)$ is
+nowhere near saturated (about 55\,\% matching). It would also need NODE\_V2 retraining and a $4\times$ larger
+cache. More promising: give the ear and hazard signals a stronger role (embed them, or let the hazard scale the
+cross-attention the way NODE\_V2's fusion probe does).
+
+\paragraph{Can DAC be replaced by wav2vec 2.0?}
+wav2vec has \textbf{no decoder} and drops much of the speaker identity, so a vocoder would have to be trained and
+might blur the voice. Better: use wav2vec features as an \textbf{extra input} and keep DAC as the output space
+(both run at 50 frames per second).
+
+\paragraph{Other encoder + decoder options.}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l L@{}}
+\toprule
+Option & Why consider it \\
+\midrule
+Mel + Vocos (already in \code{flowtse}) & simple, smooth, already installed \\
+STFT (already in \code{diffusion}) & exact reconstruction, no codec ceiling (DAC caps SI-SDR at about 8--9\,dB) \\
+EnCodec (installed) & close relative of DAC, 24\,kHz, 75\,Hz \\
+SpeechTokenizer, X-Codec 2 & wav2vec/HuBERT-like meaning \textbf{with} a decoder, 16\,kHz, 50\,Hz \\
+FACodec & splits content, prosody and \textbf{voice identity} into separate parts \\
+Mimi & very low frame rate (12.5\,Hz), built for streaming \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Before switching codecs: check disk space, install with \code{--no-deps} if needed, and measure encode-decode
+SI-SDR on the test stimuli first.
+
+%=====================================================================
+\section{Where the code lives}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l L@{}}
+\toprule
+Path & What \\
+\midrule
+\code{src/NODE\_V2/} & EEG encoder (\code{model.py}, \code{train.py}; swap and mirror augmentation in
+  \code{data.py}, \code{CropDataset}) \\
+\code{src/eeg\_diffusion/resample.py} & causal 64 $\to$ 50\,Hz resampler \\
+\code{src/eeg\_diffusion/solospeech/} & Model 1: \code{conditioning.py}, \code{udit.py}, \code{diffusion.py},
+  \code{model.py}, \code{train.py}, \code{config.yaml}, \code{run\_all.sh} \\
+\code{src/eeg\_diffusion/docs/encoders.pdf} & NODE\_V2 and DAC write-up, figures \\
+\code{src/switch\_tse/} & Model 2: \code{model.py} (generator, DAC), \code{data.py} (ECAPA, training crops),
+  \code{switch.py} (filter), \code{evaluate.py} (closed loop, \code{run\_loop}), \code{config.py} \\
+\code{Docs/TSE\_switching\_module.docx} & Model 2 design document and results \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+%=====================================================================
+\section{Next steps noted so far}
+
+\begin{itemize}
+  \item Model 1: train the \code{cond} ablations (\code{none}, \code{e}, \code{e\_ear}, \code{e\_ear\_haz},
+    \code{oracle}) and add a shuffled-EEG check.
+  \item Model 2: improve the NODE\_V2 matcher (the main limit), train the generator longer, try more sampling steps.
+  \item Both: keep an eye on disk space before long runs.
+\end{itemize}
+
+\end{document}

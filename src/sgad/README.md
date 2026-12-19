@@ -33,6 +33,7 @@ calibration error (ECE) of P(right), per protocol and per subject, and writes
 .venv/bin/python src/sgad/export_decisions.py                  # HSMM, causal -> cache/sgad/decisions_fctnet_loao_mel_hsmm.npz
 .venv/bin/python src/sgad/export_decisions.py --lag_sec 2      # HSMM deciding 2 s late
 .venv/bin/python src/sgad/export_decisions.py --decision sgad  # paper's SGAD (hard decisions only)
+.venv/bin/python src/sgad/export_decisions.py --run_name fctnet_loao_mel_ndf  # a separately named retraining
 ```
 
 LOAO: every trial is decoded by the fold that never saw its stimulus. Keys `<subject>_trial<NN>__{starts, p_right,

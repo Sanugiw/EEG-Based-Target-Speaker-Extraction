@@ -4,6 +4,7 @@
 # Each GPU step waits for free GPU memory (queue_gpu.sh, never the CPU).
 #   tmux new -d -s switchtse_v2 'bash run_version2.sh'     (from src/switch_tse; log: results/switch_tse/v2/version2.log)
 cd "$(dirname "$0")"
+export SWITCH_TSE_NORMALIZE=1  # the report and artifact paths below are for the normalised v2 run
 PY=../../.venv/bin/python
 OUT=../../results/switch_tse/v2
 exec > >(grep --line-buffered -v Warning | tee -a $OUT/version2.log) 2>&1
@@ -20,7 +21,7 @@ gpu() {                                  # gpu <min free MiB> <args>: queued on 
 set -eo pipefail
 free=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
 [ "$free" -ge 4 ] || { log "only ${free} GB free on disk, not starting"; exit 1; }
-log "generator with the DAC-latent memory (fine-tuning, resumes from memgen_last.pt)"
+log "generator with the DAC-latent memory (fine-tuning; warm start from memgen_best.pt, resumes from memgen_last.pt)"
 gpu 9000 memgen.py
 log "learned refiner: smoke test, cache, training, test with a correct memory"
 gpu 6000 refiner.py --cache --smoke
@@ -30,7 +31,7 @@ gpu 6000 refiner.py --cache
 gpu 6000 refiner.py
 gpu 6000 refiner.py --eval
 log "closed loop, version 2"
-gpu 6000 evaluate.py --mode loop --memory dac --gen memgen_best.pt --steps 8 --pf_power 1.0 --refiner
+gpu 6000 evaluate.py --refiner              # memgen_best.pt, 8 steps, mask power 1 (the defaults)
 log "diagnosis"
 $PY diagnose.py --loop test_loop_memgen_best_dacmem_refiner.json
 log "report"

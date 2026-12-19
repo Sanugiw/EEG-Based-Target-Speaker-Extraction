@@ -140,6 +140,7 @@ def main():
     _, base = load_configs(argparse.Namespace(config=None, endpoint_only=False, no_waveform=False, memory=None))
     flow = Flow(ck["cfg"], base, a.device)
     flow.ema.load_state_dict(ck["ema"])
+    flow.ema.reparameterize()                       # fold train-time branches (no-op without --rep)
     model = flow.ema.eval()
     data = load_data(base, ROOT / base["paths"]["cache"] / "eeg_feats.npy")
     res = dict(ckpt=str(ck_path.relative_to(ROOT)), gpu=torch.cuda.get_device_name(0), precision="bf16 autocast "

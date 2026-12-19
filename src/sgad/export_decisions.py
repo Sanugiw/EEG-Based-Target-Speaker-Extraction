@@ -39,6 +39,8 @@ def main():
     ap.add_argument("--window_sec", type=float, default=cfg.WINDOW_SEC)
     ap.add_argument("--decision", choices=["hsmm", "hmm", "sgad"], default="hsmm")
     ap.add_argument("--lag_sec", type=float, default=0.0, help="HSMM / HMM latency: 0 = causal")
+    ap.add_argument("--run_name", default=None,
+                    help="checkpoint/result prefix; default is derived from encoder, protocol and speech")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
@@ -48,7 +50,7 @@ def main():
     meta, speech = load_cache(cfg.CACHE_DIR, speech_file)
     streams_all = build_streams(meta, speech, cfg.SUBJECTS, win, step)
 
-    prefix = f"{args.encoder}_{args.protocol}_{cfg.run_tag(speech_file, args.window_sec)}"
+    prefix = args.run_name or f"{args.encoder}_{args.protocol}_{cfg.run_tag(speech_file, args.window_sec)}"
     with open(os.path.join(cfg.RESULTS_DIR, f"{prefix}.json")) as fh:
         trained = {f["fold"]: f for f in json.load(fh)["folds"]}
 

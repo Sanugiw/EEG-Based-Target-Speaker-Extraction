@@ -25,6 +25,8 @@ EEG ─► NODE_V2 (side-blind, frozen) ─► e(t), h(t) ─► matcher(A vs B)
 | `model.py` | frozen DAC, two-lane generator (`Generator`, `DSBlock`, 162 M parameters, 69.6 M new), flow / sound / "adds up" losses, sampler, `Cleaner` (0.2 M), fixed two-voice mask |
 | `eeg.py` | NODE_V2 parts, copied unchanged from `switch_tse/eeg.py` |
 | `brain.py` | listens, stay/switch filter state, NODE_V2 margin of A vs B, segment scoring (from `switch_tse`) |
+| `export_fctnet_generated.py` | runs each LOAO FCTNet fold against the generated voices and exports causal HSMM probabilities |
+| `evaluate_fctnet.py` | validation-calibrated FCTNet tracker/gate and full OP2/OP3 test on the cached acoustic loop |
 | `train.py` | `--stage gen` (generator) and `--stage cleaner`; resumable; one `EPOCH` line per epoch |
 | `evaluate.py` | `--mode clean` (OP1), `--mode loop` (OP2 + OP3 + shuffled-EEG control), `--mode all` |
 | `run_all.sh` | everything end to end; each GPU step waits for free GPU memory (`queue_gpu.sh`) |
@@ -37,13 +39,29 @@ NDF_DEVICE=cpu $PY train.py --smoke --tiny    # code check on the CPU (small ran
 $PY train.py --stage gen                      # generator (warm start), resumable
 $PY train.py --stage cleaner                  # cache generator outputs, train the cleaner
 $PY evaluate.py --mode all                    # test: OP1 clean, then OP2 / OP3 loop
+$PY export_fctnet_generated.py --run_name fctnet_loao_mel_ndf
+$PY evaluate_fctnet.py \
+  --decisions ../../cache/sgad/decisions_fctnet_loao_mel_ndf_hsmm.npz \
+  --test_decisions ../../cache/sgad/decisions_fctnet_loao_mel_ndf_generated_hsmm.npz
 $PY evaluate.py --mode loop --max_stimuli 2 --max_listens 8     # quick loop check
 tmux new -d -s ndf 'bash run_all.sh'          # all of the above, queued for GPU memory
 ```
 
 Outputs: `cache|checkpoints|results/gen_switch_tse/ndf/` (the earlier gen_switch_tse run's files stay in the parent
 folders). Results: `results/gen_switch_tse/ndf/test_clean.md|json`, `test_loop.md|json`, `loop_streams.npz`,
-logs `run_all.log`; histories `checkpoints/gen_switch_tse/ndf/{gen,cleaner}_history.json`.
+`test_loop_fctnet.md|json`; logs `run_all.log`; histories
+`checkpoints/gen_switch_tse/ndf/{gen,cleaner}_history.json`.
+
+### FCTNet / SGAD brain path
+
+`export_fctnet_generated.py` replaces NODE_V2 with the trained SGAD FCTNet matcher. Test speech features are
+computed from NeuroDAC-Flow's generated voices (not the clean AASD channels), and each stimulus is handled by the
+LOAO fold that never trained on it. The causal HSMM is fitted from training durations and validation evidence.
+`evaluate_fctnet.py` aligns its 1 s / 0.2 s-hop posterior to the 0.25 s player grid without looking ahead, selects
+the tracker threshold and refractory period on all validation listens, selects the confidence-gate exponent on a
+fixed validation subset, and reports hard/gated audio plus a shuffled-decision control. FCTNet predicts physical
+left/right; AASD's `left_gender` metadata maps that to NeuroDAC's stable male/female slots. This mapping is specific
+to the AASD protocol and should be replaced by a learned slot/side association for unknown real-world mixtures.
 
 ## Evaluation (test split, 8 kHz, same protocol as `switch_tse`)
 

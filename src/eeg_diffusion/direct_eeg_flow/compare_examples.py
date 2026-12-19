@@ -63,6 +63,7 @@ def main():
                     map_location="cpu", weights_only=False)
     flow = Flow(ck["cfg"], base, dev)
     flow.ema.load_state_dict(ck["ema"])
+    flow.ema.reparameterize()                       # fold train-time branches (no-op without --rep)
     c = Ctx(data, ck["cfg"])
     fb = {k: v.to(dev) for k, v in collate([c.get(*it) for it in picks]).items()}
     assert torch.allclose(fb["target"][:, -data.win:].float(), ob["target"].float())   # same samples

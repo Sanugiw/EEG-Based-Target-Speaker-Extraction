@@ -1,20 +1,17 @@
-"""Data: stimuli (loudness-normalised), speaker embeddings, DAC latent statistics, Mel features for Stage 1.
+"""Data: stimuli, DAC latent statistics, Mel features for Stage 1.
 
-    python data.py          # cache/switch_tse/v2/{ecapa, latent_stats, mel_norm, mel_stats}.npz (~5 min, no download)
+    python data.py          # cache/switch_tse/v2/{latent_stats, mel_norm, mel_stats}.npz (~3 min)
 
 Loudness (v2): each talker is scaled to the same active-speech level (TARGET_DB) and the mixture is re-made as their
-sum, so the louder-left imbalance of the released files cannot steer the memory or the matching evidence. Every
-stage (generator crops, Stage-1 features, evaluation references) uses the normalised audio.
+sum. With SWITCH_TSE_NORMALIZE=0, every stage uses the released talker levels.
 
-The generator learns to extract the talker named by the talker memory c, from the mono mixture left + right.
-Training needs no EEG: the memory is the ECAPA embedding of the target talker taken from ANOTHER part of the
-same stimulus (as the memory would hold it at test time), with leakage and noise added.
+The generator (memgen.py) learns to extract the talker named by the talker memory, from the mono mixture left + right.
+Training needs no EEG: the memory is the DAC latents of 3 s of the target talker from ANOTHER part of the same
+stimulus (as the memory would hold it at test time), with some of the other talker leaked in.
 
 CACHE (cache/switch_tse/v2)
     mel_norm.npz       "<mix_file>" -> (2, 28, 7680) float16: SGAD/NODE_V2's 28-band log-Mel at 128 Hz of the normalised
                        left / right talker, standardised per band with TRAIN-stimulus statistics (mel_stats.npz)
-    ecapa.npz          "<mix_file>" -> (2, n_win, 192): ECAPA-TDNN embedding of the left / right talker over
-                       3 s windows every 0.5 s (window k covers [k * 0.5, k * 0.5 + 3) s), L2-normalised
     latent_stats.npz   mean / std per DAC latent channel (train stimuli, mixtures and talkers)
 
 Splits by StimList TrialID, as every TSE folder (val 3, 11, ..., 59; test 7, 15, ..., 61; train = the other 46,
@@ -26,7 +23,6 @@ import soundfile as sf
 import torch
 from scipy import signal
 from scipy.signal import resample_poly
-from torch.utils.data import Dataset
 
 import config as C
 
@@ -76,7 +72,7 @@ def load_norm(mix_file):
 
 
 class Audio:
-    """All stimuli in memory (16 kHz, float32, ~0.5 GB), loudness-normalised."""
+    """All stimuli in memory (16 kHz, float32, ~0.5 GB) at the configured loudness."""
 
     def __init__(self, splits=("train", "val", "test")):
         self.items = [s for s in stimuli() if s[2] in splits]
@@ -84,20 +80,6 @@ class Audio:
 
     def split(self, name):
         return [m for m, _, s in self.items if s == name]
-
-
-# ================================================================ speaker embeddings
-def ecapa_model(device):
-    from speechbrain.inference.speaker import EncoderClassifier
-    return EncoderClassifier.from_hparams(source=C.ECAPA_SOURCE, savedir=str(C.CKPT_DIR / "ecapa"),
-                                          run_opts={"device": device})
-
-
-@torch.no_grad()
-def embed(model, wav):
-    """(B, N) 16 kHz -> (B, 192) L2-normalised ECAPA embeddings."""
-    e = model.encode_batch(wav).squeeze(1)
-    return torch.nn.functional.normalize(e, dim=-1)
 
 
 # ================================================================ Mel features (SGAD / NODE_V2 speech input, copied from saasdnet)
@@ -134,7 +116,7 @@ def load_mel_norm():
 
 
 def build_cache(part="all"):
-    """part: "mel" (CPU only: normalised Mel for Stage 1) or "all" (+ ECAPA embeddings and DAC latent stats)."""
+    """part: "mel" (CPU only: normalised Mel for Stage 1) or "all" (+ DAC latent stats)."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
     C.CACHE_DIR.mkdir(parents=True, exist_ok=True)
     audio = Audio()
@@ -146,23 +128,10 @@ def build_cache(part="all"):
     np.savez(C.CACHE_DIR / "mel_stats.npz", mu=mu, sd=sd)
     np.savez(C.CACHE_DIR / "mel_norm.npz", **{m: ((v - mu[None, :, None]) / sd[None, :, None]).astype(np.float16)
                                               for m, v in raw.items()})
-    print(f"  Mel features of {len(raw)} normalised stimuli -> mel_norm.npz", flush=True)
+    levels = "equalised levels" if C.NORMALIZE else "original levels"
+    print(f"  Mel features of {len(raw)} stimuli at {levels} -> mel_norm.npz", flush=True)
     if part == "mel":
         return
-    model = ecapa_model(device)
-    win, hop = int(C.ENR_WIN_S * C.SR), int(C.ENR_HOP_S * C.SR)
-    emb = {}
-    for m, _, split in audio.items:
-        x = torch.from_numpy(audio.wav[m]).to(device)
-        starts = range(0, x.shape[1] - win + 1, hop)
-        out = []
-        for ch in range(2):
-            segs = torch.stack([x[ch, s:s + win] for s in starts])
-            out.append(torch.cat([embed(model, segs[i:i + 64]) for i in range(0, len(segs), 64)]).cpu().numpy())
-        emb[m] = np.stack(out).astype(np.float32)
-        print(f"  {m} ({split}): {emb[m].shape[1]} windows", flush=True)
-    np.savez(C.CACHE_DIR / "ecapa.npz", **emb)
-
     from model import FrozenDAC
     dac = FrozenDAC(device)
     acc, n = 0, 0
@@ -175,58 +144,8 @@ def build_cache(part="all"):
     mean = acc[0] / n
     std = (acc[1] / n - mean ** 2).clamp_min(1e-8).sqrt()
     np.savez(C.CACHE_DIR / "latent_stats.npz", mean=mean.float().cpu().numpy(), std=std.float().cpu().numpy())
-    print(f"Done -> {C.CACHE_DIR}/ecapa.npz, latent_stats.npz (mean |mu| {mean.abs().mean():.3f}, "
+    print(f"Done -> {C.CACHE_DIR}/latent_stats.npz (mean |mu| {mean.abs().mean():.3f}, "
           f"mean sd {std.mean():.3f})")
-
-
-# ================================================================ training crops
-class CropDataset(Dataset):
-    """Random 4 s crops of a stimulus. The target is a random talker; the memory c is that talker's ECAPA
-    embedding from a window of the same stimulus that does not overlap the crop, with leakage of the other
-    talker (c = norm((1 - a) c_target + a c_other), a ~ U(0, LEAK_MAX)) and noise, as the self-enrolled memory
-    of an imperfect extractor would be. Condition dropout: with P_DROP, c = None (null token) and the target is
-    the mixture itself, so the model also learns the "return the mixture" prediction used by the guidance.
-
-    -> mix (N,), target (N,), other (N,), c (192,), has_c (bool)"""
-
-    def __init__(self, audio, mixes, ecapa, length, train=True, seed=C.SEED):
-        self.audio, self.mixes, self.ecapa, self.length, self.train = audio, mixes, ecapa, length, train
-        self.n = int(C.WIN_S * C.SR)
-        self.rng = np.random.default_rng(seed)
-
-    def __len__(self):
-        return self.length
-
-    def __getitem__(self, i):
-        rng = self.rng if self.train else np.random.default_rng(C.SEED + i)
-        m = self.mixes[rng.integers(len(self.mixes))]
-        x = self.audio.wav[m]
-        s = int(rng.integers(0, x.shape[1] - self.n))
-        tgt = int(rng.integers(2))
-        mix = x[0, s:s + self.n] + x[1, s:s + self.n]
-        target, other = x[tgt, s:s + self.n], x[1 - tgt, s:s + self.n]
-
-        emb = self.ecapa[m]                                     # (2, n_win, 192)
-        starts = np.arange(emb.shape[1]) * C.ENR_HOP_S * C.SR
-        ok = np.flatnonzero((starts + C.ENR_WIN_S * C.SR <= s) | (starts >= s + self.n))
-        k = int(rng.choice(ok))
-        c = emb[tgt, k]
-        if self.train:
-            a = rng.uniform(0, C.LEAK_MAX)
-            c = (1 - a) * c + a * emb[1 - tgt, k] + C.EMB_NOISE * rng.standard_normal(c.shape)
-            c = c / (np.linalg.norm(c) + 1e-8)
-            g = 10 ** (rng.uniform(-C.GAIN_DB, C.GAIN_DB) / 20)
-            mix, target, other = mix * g, target * g, other * g
-        has_c = not (self.train and rng.random() < C.P_DROP)
-        if not has_c:
-            target = mix
-        f = lambda v: torch.from_numpy(np.ascontiguousarray(v, dtype=np.float32))
-        return dict(mix=f(mix), target=f(target), other=f(other), c=f(c), has_c=torch.tensor(has_c))
-
-
-def load_ecapa():
-    z = np.load(C.CACHE_DIR / "ecapa.npz")
-    return {k: z[k] for k in z.files}
 
 
 if __name__ == "__main__":

@@ -1,0 +1,27 @@
+Use case: infographic-diagram. The attached image is a STYLE AND LAYOUT REFERENCE ONLY. Draw a NEW engineering block diagram for a different EEG-only model specified below. Match the reference's visual language closely: wide horizontal compact canvas roughly 2.4:1, white background, fine dark outlines, softly rounded modest rectangular boxes, small navy or orange all-caps branch labels directly above each branch, neat subtle pastel fills, thin straight connectors, lots of white space between the branches, compact clean engineering typography, and a narrow purple-framed OUTPUT panel at the right. The diagram itself should fill the frame. No large title or oversized typography, no big legend, no shadows, no extra content. Use a flat vector-like scientific diagram look. It must resemble the supplied example, not a marketing infographic.
+
+Layout and exact text by block, splitting lines as needed:
+Left at mid-height, two small gray-blue blocks linked by an arrow:
+"EEG" / "62 ch at 128 Hz"
+"Windowing" / "Past EEG only"
+
+The Windowing block forks into an upper blue row and a lower pale orange row.
+Upper row heading: "TWO-SCALE EEG BRANCH". Flow left-to-right through blue blocks:
+"Current + earlier EEG" / "Latest 2 s + up to three" / "earlier 2 s blocks"
+"Frozen two-scale encoder" / "Waveform CNN + band power"
+"64-d embeddings" / "Current + earlier blocks"
+Then an upper/middle pale blue-purple block "Endpoint GRU readouts" / "Direction score + switch cue". Use a solid arrow from embeddings to the Endpoint GRU readouts.
+Lower row heading: "LATEST-SECOND WAVEFORM BRANCH". Flow left-to-right through pale orange blocks:
+"Latest 1 s EEG"
+"Frozen waveform CNN" / "Mean + standard deviation"
+"Recent feature projection"
+The recent feature projection feeds the Endpoint GRU readouts via a solid rising arrow. The blocks are equal-height and their centerlines aligned within each row.
+
+To the right of the Endpoint GRU readouts, place a pale purple "Confidence rule" block on the upper row with subline "Confirm weak changes", fed directly by a solid arrow from the Endpoint GRU readouts.
+Place one small pale amber block under the confidence rule labeled "Learned recent-EEG blend". It has two thin dashed amber inputs from the Endpoint GRU readouts and from the Frozen waveform CNN, then a thin dashed amber output going up to the Confidence rule. Do not invent extra arrows. The dashed line should look like the only optional path.
+
+At the far right use the reference's single thin purple outlined panel with two compact inset cards and heading "OUTPUT". The Confidence rule feeds the first card via a solid purple arrow:
+Card 1 text "Attention direction" / "Left or right"
+Card 2 text "Decision timing" / "First output at 2 s" / "Updates every 1 s"
+Add a small restrained line of text near the bottom of the output panel inside it: "69.35% at 2 s scoring".
+Do not copy the example's Matcher, Tracker, Subject adapter, Ear logit, Hazard, fast or slow branch titles, or numbered output badges. Only use the quoted labels supplied in this brief. All arrows point downstream. Keep the box labels correct and readable, and follow the reference's understated engineering style.

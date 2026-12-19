@@ -1,0 +1,105 @@
+\documentclass[border=10pt]{standalone}
+\usepackage{amsmath,amssymb,xcolor,tikz}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds}
+\definecolor{cSame}{HTML}{E3E3E3}
+\definecolor{cNew}{HTML}{B7E4B0}
+\definecolor{cEdge}{HTML}{4A4A4A}
+\definecolor{cPanel}{HTML}{F7F7F7}
+\definecolor{cTrain}{HTML}{FFF4DC}
+\begin{document}
+\begin{tikzpicture}[>={Stealth[length=2.4mm]}, font=\small, line width=0.6pt,
+  box/.style={draw=cEdge, rounded corners=3pt, align=center, minimum height=12mm, minimum width=26mm, inner sep=3pt},
+  same/.style={box, fill=cSame},
+  new/.style={box, fill=cNew, draw=black, line width=0.9pt},
+  io/.style={align=center, font=\small},
+  arr/.style={->, cEdge, line width=0.8pt},
+  lab/.style={font=\scriptsize, fill=white, inner sep=1.5pt},
+  panel/.style={draw=cEdge!70, rounded corners=6pt, fill=cPanel, dashed, line width=0.7pt},
+  ptitle/.style={font=\bfseries\small, anchor=north west}]
+
+% ================================================================ title + legend
+\node[font=\bfseries\Large, anchor=west] at (0, 13.4) {Direct EEG flow with train-time overparameterization};
+\node[anchor=west, text=cEdge] at (0, 12.75) {runs \texttt{rep} (EEG cue) and \texttt{rep\_oracle} (true-side cue, ceiling)\quad$\cdot$\quad 16 kHz audio, DAC latents at 50 Hz};
+\node[same, minimum width=9mm, minimum height=5mm] at (20.6, 13.4) {};
+\node[anchor=west] at (21.2, 13.4) {unchanged};
+\node[new, minimum width=9mm, minimum height=5mm] at (20.6, 12.75) {};
+\node[anchor=west] at (21.2, 12.75) {changed / new};
+
+% ================================================================ row 1: audio path
+\def\ya{10.2}
+\node[io] (mix) at (0.9, \ya) {\textbf{mixture}\\$s_L + s_R$\\[-1pt]{\scriptsize 1 s context + 4 s}};
+\node[same] (enc) at (4.0, \ya) {DAC encoder\\{\scriptsize\textbf{frozen}}};
+\node[same] (chart) at (7.6, \ya) {chart norm\\$m = (z_m-\mu)/\sigma$};
+
+% ================================================================ row 2: EEG path
+\def\yb{6.2}
+\node[io] (eeg) at (0.9, \yb) {\textbf{EEG}\\62 ch, 128 Hz};
+\node[same] (node) at (4.0, \yb) {NODE\_V2\\{\scriptsize\textbf{frozen}}\\[-1pt]{\scriptsize ear evidence, hazard}};
+\node[same] (cnd) at (7.6, \yb) {resampler + MLP\\{\scriptsize\textbf{frozen}}\\[-1pt]{\scriptsize $c_n$, hazard $p_n$}};
+\node[same, minimum width=30mm] (mem) at (11.5, \yb) {adaptive memory\\[1pt]{\scriptsize $h_n = h_{n-1} + a_n(c_n - h_{n-1})$}\\{\scriptsize $a_n = 0.1 + 0.75\,p_n$}};
+\node[new, minimum width=30mm] (orc) at (7.6, 3.6) {\texttt{rep\_oracle} only\\[1pt]{\scriptsize $c_n = \mathrm{Emb}(\text{true side})$}\\{\scriptsize $p_n = $ true switch}};
+
+\draw[arr] (mix) -- (enc);
+\draw[arr] (enc) -- (chart);
+\draw[arr] (eeg) -- (node);
+\draw[arr] (node) -- (cnd);
+\draw[arr] (cnd) -- (mem);
+\draw[arr, dashed] (orc.east) -| node[lab, pos=0.25] {replaces $c_n, p_n$} (mem.south);
+
+% ================================================================ generator panel
+\begin{scope}[on background layer]
+  \node[panel, minimum width=62mm, minimum height=100mm, anchor=north west] (G) at (14.0, 11.9) {};
+\end{scope}
+\node[ptitle] at ($(G.north west)+(0.25,-0.15)$) {causal one-step generator $F_\theta(m, 0, 1, h)$};
+
+\def\gx{17.1}
+\node[new, minimum width=40mm] (inp) at (\gx, 10.2) {input projection\\{\scriptsize\textbf{RepLinear} 1024$\to$256}};
+\node[new, minimum width=50mm, minimum height=27mm] (tcn) at (\gx, 7.3) {\textbf{6 causal TCN blocks}\\[-1pt]{\scriptsize dilations 1, 2, 4, 8, 16, 32}\\[3pt]
+  {\scriptsize FiLM$(h)$ $\to$ \textbf{RepLinear} pw1}\\{\scriptsize $\to$ \textbf{RepDWConv} $k{=}3$ $\to$ SiLU}\\{\scriptsize $\to$ \textbf{RepLinear} pw2 $\to$ dropout 0.1}};
+\node[same, minimum width=40mm] (s4d) at (\gx, 4.55) {S4D layers\\{\scriptsize after blocks 3 and 6}};
+\node[new, minimum width=40mm] (head) at (\gx, 2.75) {head\\{\scriptsize\textbf{RepLinear} 256$\to$1024}};
+\node[font=\scriptsize, text=cEdge] at (\gx, 1.6) {30.8 M parameters training $\to$ \textbf{3.4 M} at test};
+
+\draw[arr] (chart.east) -- node[lab, above=1pt] {$m$} (inp.west);
+\draw[arr] (inp) -- (tcn);
+\draw[arr] (tcn) -- (s4d);
+\draw[arr] (s4d) -- (head);
+\draw[arr] (mem.east) -- node[lab, above=1pt] {$h$} (tcn.west |- mem.east);
+
+% ================================================================ row 1 continued: output
+\node[same, minimum width=24mm] (upd) at (23.4, 10.2) {$\hat Y = z_m + \sigma\,v$};
+\node[same] (dec) at (23.4, 7.3) {RVQ (12) +\\DAC decoder\\{\scriptsize\textbf{frozen}}};
+\node[io] (out) at (23.4, 4.9) {\textbf{attended}\\\textbf{talker}\\{\scriptsize 16 kHz}};
+\draw[arr] (head.east) -- node[lab, above=1pt] {$v$} ++(1.4,0) |- (upd.west);
+\draw[arr] (upd) -- (dec);
+\draw[arr] (dec) -- (out);
+
+% ================================================================ bottom: training only
+\begin{scope}[on background layer]
+  \node[draw=cEdge!70, rounded corners=6pt, fill=cTrain, minimum width=242mm, minimum height=62mm, anchor=north west] (T) at (0, 0.9) {};
+\end{scope}
+\node[ptitle] at ($(T.north west)+(0.25,-0.15)$) {training only (removed or folded at test)};
+
+\node[new, minimum width=52mm, minimum height=22mm, font=\scriptsize] (rdw) at (3.2, -1.65)
+  {\textbf{RepDWConv}\\[2pt]$\sum_{j=1}^{3}\mathrm{BN}_j(\mathrm{DWConv}^{j}_{k=3,d}(u))$\\$+\,\mathrm{BN}_s(s\odot u_t) + \mathrm{BN}_{id}(u_t)$};
+\node[same, minimum width=30mm, font=\scriptsize] (rdwT) at (3.2, -4.0) {one causal DWConv + bias};
+\draw[arr] (rdw) -- node[lab, right=2pt] {fold (exact)} (rdwT);
+
+\node[new, minimum width=52mm, minimum height=22mm, font=\scriptsize] (rln) at (9.4, -1.65)
+  {\textbf{RepLinear}\\[2pt]$\sum_{b=1}^{2} W_2^{b}(W_1^{b}x + b_1^{b}) + b_2^{b}$\\inner width $2\times$};
+\node[same, minimum width=30mm, font=\scriptsize] (rlnT) at (9.4, -4.0) {one Linear $W=\sum_b W_2^{b}W_1^{b}$};
+\draw[arr] (rln) -- node[lab, right=2pt] {fold (exact)} (rlnT);
+
+\node[new, minimum width=48mm, minimum height=22mm, font=\scriptsize, align=left] (loss) at (15.6, -1.65)
+  {\textbf{loss} (through real RVQ + decoder)\\[2pt]
+   $0.5\,\mathcal{L}_\text{interval} + \mathbf{2.0}\,\mathcal{L}_\text{endpoint}$\\
+   $+\,\mathbf{0.5}\,(-\text{SI-SDR}) + 0.5\,\text{MR-STFT}$};
+\node[new, minimum width=48mm, minimum height=13mm, font=\scriptsize, align=left] (ema) at (15.6, -4.0)
+  {\textbf{EMA 0.999} + BatchNorm recalibration\\best of EMA / raw weights kept};
+
+\node[same, minimum width=24mm, minimum height=22mm, font=\scriptsize, align=left] (reg) at (21.3, -1.65)
+  {\textbf{regularisation}\\[2pt]dropout 0.1\\EEG-cue dropout 0.1\\EEG-cue noise 0.1\\talker gain $\pm$3 dB\\weight decay 0.05};
+\node[font=\scriptsize, text=cEdge, align=left, anchor=west] at (19.8, -4.0) {fold error $\approx 10^{-6}$\\lr $10^{-4}$, AdamW};
+
+\end{tikzpicture}
+\end{document}

@@ -138,3 +138,6 @@ Every metric is computed on whole 60 s trials, after the 2 s warm-up.
 - **D:** the earlier encoders on the same split and test listens (Encoder_NODE runs, linear model), read at 2 s.
 - **E:** cross-subject left/right encoders (REVE, CBraMod, lateral_gat). These are a different task and split, so
   they are a reference only.
+
+The [EEG-only direction experiment record](../../Docs/AASD_direction_decoding_experiment_record.md#participant-adapter-ablation)
+documents the half-second readout and the matched adapter ablation on five unseen-mixture folds.

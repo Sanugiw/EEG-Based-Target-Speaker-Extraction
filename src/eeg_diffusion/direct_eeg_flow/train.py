@@ -73,6 +73,19 @@ def load_configs(args):
         cfg["model"].update(dropout=0.1, cond_dropout=0.1, cond_noise=0.1)
         cfg["data"].update(talker_gain_db=3.0)
         cfg["training"].update(weight_decay=0.05, epochs=80)
+    if getattr(args, "rep", False):                          # FastViT-style train-time overparameterization
+        cfg["model"]["rep"] = dict(enabled=True, conv_branches=3, lin_branches=2, lin_expand=2)
+    if getattr(args, "lr", None) is not None:
+        cfg["training"]["learning_rate"] = args.lr
+    if getattr(args, "patience", None):
+        cfg["training"]["early_stopping_patience"] = args.patience
+    if getattr(args, "w_endpoint", None) is not None:      # holds the latent scale that SI-SDR ignores
+        cfg["loss"]["w_endpoint"] = args.w_endpoint
+    if getattr(args, "w_sisdr", None) is not None:
+        cfg["loss"]["w_sisdr"] = args.w_sisdr
+    if getattr(args, "oracle", False):                       # ceiling: true attended side replaces the EEG
+        cfg["model"].update(cue="oracle", cond_dropout=0.0, cond_noise=0.0)
+        cfg["training"]["epochs"] = min(cfg["training"]["epochs"], 40)
     return cfg, base
 
 
@@ -90,7 +103,7 @@ class Flow:
     def inputs(self, b, T_valid):
         zm, zy = self.fe.encode(b["mix"]), self.fe.encode(b["target"])
         T = zm.shape[-1]
-        c, p = self.fe.condition(b["feats"], T)
+        c, p = self.model.cue(*self.fe.condition(b["feats"], T), b["lab50"])
         mask = torch.zeros(zm.shape[0], T, device=zm.device)
         mask[:, T - T_valid:] = 1
         return zm, zy, c, p, mask
@@ -140,7 +153,7 @@ class Flow:
     def predict(self, b, model, T_valid, n_valid, eeg="real"):
         """Deployment path on a batch: one evaluation, hard RVQ12 + decoder. eeg: real | none (zero condition)."""
         zm = self.fe.encode(b["mix"])
-        c, p = self.fe.condition(b["feats"], zm.shape[-1])
+        c, p = model.cue(*self.fe.condition(b["feats"], zm.shape[-1]), b["lab50"])
         if eeg == "none":
             c, p = torch.zeros_like(c), torch.zeros_like(p)
         with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -296,6 +309,8 @@ class Trainer:
         d = self.tr["ema_decay"]
         for pe, pm in zip(self.ema.parameters(), self.model.parameters()):
             pe.mul_(d).add_(pm.detach(), alpha=1 - d)
+        for be, bm in zip(self.ema.buffers(), self.model.buffers()):   # BatchNorm statistics of the rep branches
+            be.copy_(bm)
 
     def train_epoch(self):
         self.model.train()
@@ -321,6 +336,20 @@ class Trainer:
         row = {k: float(np.mean(v)) for k, v in acc.items() if v}
         row.update(grad_norm=float(np.mean(gn)), pair_frac=float(np.mean(pairs)), alpha=alpha, a_range=a_rng)
         return row
+
+    @torch.no_grad()
+    def recalibrate_bn(self, model, n_batches=64):
+        """Re-estimate BatchNorm statistics for averaged (EMA) weights: the raw model's statistics do not fit them."""
+        bns = [m for m in model.modules() if isinstance(m, torch.nn.modules.batchnorm._BatchNorm)]
+        if not bns:
+            return
+        model.eval()
+        for m in bns:
+            m.reset_running_stats(); m.momentum = None; m.train()      # cumulative average over the pass
+        for _ in range(n_batches):
+            self.flow.predict(to_dev(self.next_batch(), self.device), model, self.T_valid, self.n_valid)
+        for m in bns:
+            m.momentum = 0.1; m.eval()
 
     @torch.no_grad()
     def validate(self, model):
@@ -352,14 +381,21 @@ class Trainer:
             self.epoch += 1
             row.update(epoch=self.epoch, step=self.step, lr=self.sched.get_last_lr()[0], batch=self.batch, accum=self.accum)
             if self.epoch % tr["val_every"] == 0 or self.epoch == tr["epochs"]:
+                self.recalibrate_bn(self.ema)
                 row["val_sisdr"], row["val_sisdri"], row["val_select"] = self.validate(self.ema)
                 self.model.eval()
-                row["val_sisdr_raw"] = self.validate(self.model)[0]
-                if row["val_sisdr"] > self.best["val_sisdr"]:
-                    self.best = dict(val_sisdr=row["val_sisdr"], val_sisdri=row["val_sisdri"],
-                                     val_select=row["val_select"], epoch=self.epoch, step=self.step)
+                raw = self.validate(self.model)
+                row["val_sisdr_raw"] = raw[0]
+                use_raw = raw[0] > row["val_sisdr"]          # keep whichever weights score higher
+                score, sisdri, sel = raw if use_raw else (row["val_sisdr"], row["val_sisdri"], row["val_select"])
+                if score > self.best["val_sisdr"]:
+                    self.best = dict(val_sisdr=score, val_sisdri=sisdri, val_select=sel, epoch=self.epoch,
+                                     step=self.step, weights="raw" if use_raw else "ema")
                     self.checks_since_best = 0
-                    atomic_save(self.weights(), self.dir / "best_sisdr.pt")
+                    w = self.weights()
+                    if use_raw:                              # evaluate/stream load the "ema" key
+                        w["ema"] = self.model.state_dict()
+                    atomic_save(w, self.dir / "best_sisdr.pt")
                 else:
                     self.checks_since_best += 1
             row["sec"] = time.time() - t0
@@ -452,6 +488,12 @@ def main():
     ap.add_argument("--memory", default=None, help="adaptive | bypass")
     ap.add_argument("--regularize", action="store_true", help="dropout, EEG-condition dropout/noise, talker-gain "
                     "augmentation, weight decay 0.05, 80-epoch schedule")
+    ap.add_argument("--rep", action="store_true", help="train-time overparameterization (rep.py), fused for testing")
+    ap.add_argument("--lr", type=float, default=None, help="peak learning rate (config: 2e-4)")
+    ap.add_argument("--w_endpoint", type=float, default=None, help="weight of the endpoint latent MSE (config 0.5)")
+    ap.add_argument("--w_sisdr", type=float, default=None, help="weight of the -SI-SDR waveform loss")
+    ap.add_argument("--patience", type=int, default=None, help="early stopping: validation checks without improvement")
+    ap.add_argument("--oracle", action="store_true", help="ceiling run: true attended side as the cue")
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = True

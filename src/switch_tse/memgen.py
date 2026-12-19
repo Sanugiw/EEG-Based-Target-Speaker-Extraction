@@ -1,19 +1,20 @@
-"""Option 1: one audio encoder-decoder pair. The talker memory is DAC latents, not an ECAPA embedding.
+"""Generator training: one audio encoder-decoder pair (DAC), the talker memory is DAC latents.
 
-    python memgen.py              # fine-tune RF_GEN with the DAC-latent memory (resumable) -> checkpoints/.../memgen_best.pt
-    python memgen.py --eval       # test stimuli, correct memory: generator / + fixed post-filter, next to the ECAPA
-                                  #   generator -> results/switch_tse/v2/test_clean_memgen.md / .json
+    python memgen.py              # train (resumable) -> checkpoints/switch_tse/v2/memgen_best.pt
+    python memgen.py --eval       # test stimuli, correct memory: generator / + fixed post-filter
+                                  #   -> results/switch_tse/v2/test_clean_memgen.md / .json
     python memgen.py --smoke      # a few steps
-    python evaluate.py --mode loop --memory dac --gen memgen_best.pt --steps 8 --pf_power 1   # closed loop
 
 Memory: the standardised DAC latents (150 frames, 1024-d) of 3 s of the talker; in the closed loop the last 3 s of
-the generator's own output, or of the remainder (mixture - output) after a switch. The generator reads it with an
-attentive-statistics pooling (per-frame MLP, attention weights over time, weighted mean and standard deviation,
-MLP to the condition size), which replaces the ECAPA projection (c_mlp); a learned null vector replaces the null
-embedding for classifier-free guidance. Everything else is RF_GEN's network and is fine-tuned from its weights
-(flow loss + the refine step's waveform loss), the pooling from scratch with a higher learning rate.
+the generator's own output, or of the remainder (mixture - output) after a switch. The generator (model.py) reads it
+with an attentive-statistics pooling (MemPool); a learned null vector replaces it for classifier-free guidance.
+Loss: flow matching + the waveform loss through the frozen DAC decoder (model.refine_losses).
+Start: MG_INIT (default memgen_best.pt) if it exists, so a rerun fine-tunes the current generator further (pooling at
+MG_LR_NEW, the rest at MG_LR_OLD; memgen_best.pt is replaced only by a better validation score); without it every
+weight is new and trained at MG_LR_NEW. (memgen_best.pt itself was fine-tuned from the first generator, whose memory
+was a speaker embedding; that code and checkpoint were removed on 2026-12-11.)
 Training memory: a 3 s window of the target talker that does not overlap the crop, plus up to MG_LEAK_MAX x the
-other talker's waveform (an imperfect output), random gain. Condition dropout as before (target = the mixture).
+other talker's waveform (an imperfect output), random gain. Condition dropout P_DROP (target = the mixture).
 """
 import argparse
 import json
@@ -21,76 +22,15 @@ import time
 
 import numpy as np
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 import config as C
 from data import Audio
-from model import FrozenDAC, Generator, LatentNorm, MultiResMel, refine_losses, sample, si_sdr, sinusoid
+from model import FrozenDAC, Generator, LatentNorm, MultiResMel, load_generator, refine_losses, sample, si_sdr
 
 N = int(C.WIN_S * C.SR)
 MEM_N = int(C.MG_MEM_S * C.SR)
 BEST, LAST, HIST = (C.CKPT_DIR / f"{C.MG_TAG}_{n}" for n in ("best.pt", "last.pt", "history.json"))
-
-
-class MemPool(nn.Module):
-    """Standardised DAC latents (B, Tm, 1024) -> condition vector (B, d): attentive statistics pooling."""
-
-    def __init__(self, d):
-        super().__init__()
-        self.frame = nn.Sequential(nn.Linear(C.LATENT_DIM, d), nn.GELU(), nn.Linear(d, d))
-        self.att = nn.Sequential(nn.Linear(d, d // 4), nn.Tanh(), nn.Linear(d // 4, 1))
-        self.out = nn.Sequential(nn.LayerNorm(2 * d), nn.Linear(2 * d, d), nn.SiLU(), nn.Linear(d, d))
-
-    def forward(self, z):
-        h = self.frame(z)
-        a = torch.softmax(self.att(h).float(), 1)
-        hf = h.float()
-        mu = (a * hf).sum(1)
-        sd = (a * (hf - mu[:, None]) ** 2).sum(1).clamp_min(1e-5).sqrt()
-        return self.out(torch.cat([mu, sd], -1).to(h.dtype))
-
-
-class MemGenerator(Generator):
-    """The generator of model.py with the DAC-latent memory instead of the ECAPA embedding."""
-
-    def __init__(self):
-        super().__init__()
-        del self.c_mlp, self.null_c
-        self.pool = MemPool(C.HIDDEN)
-        self.null_p = nn.Parameter(torch.zeros(C.HIDDEN))
-
-    def forward(self, xt, z_mix, t, mem, has_c):
-        """xt, z_mix (B, T, D); t (B,); mem (B, Tm, D) standardised memory latents; has_c (B,) -> velocity."""
-        T = xt.shape[1]
-        p = self.pool(mem)
-        p = torch.where(has_c[:, None], p, self.null_p.to(p.dtype).expand_as(p))
-        cond = self.t_mlp(sinusoid(t * 1000, 256)) + p
-        pos = sinusoid(torch.arange(T, device=xt.device), C.HIDDEN)[None]
-        x = self.inp(torch.cat([xt, z_mix], -1)) + pos
-        for blk in self.blocks:
-            x = blk(x, cond)
-        s, b = self.mod_out(F.silu(cond))[:, None].chunk(2, -1)
-        return self.out(self.n_out(x) * (1 + s) + b)
-
-
-def init_from(path):
-    gen = MemGenerator()
-    sd = {k: v for k, v in torch.load(path, map_location="cpu", weights_only=False)["model"].items()
-          if not k.startswith(("c_mlp.", "null_c"))}
-    missing, unexpected = gen.load_state_dict(sd, strict=False)
-    assert not unexpected and all(k.startswith(("pool.", "null_p")) for k in missing), (missing, unexpected)
-    return gen
-
-
-def load_memgen(path=None, device="cpu"):
-    path = path or BEST
-    ck = torch.load(path, map_location="cpu", weights_only=False)
-    gen = MemGenerator()
-    gen.load_state_dict(ck["model"])
-    print(f"[ckpt] {path.name}: epoch {ck.get('epoch', '?')}, val SI-SDR {ck.get('best', float('nan')):+.2f} dB")
-    return gen.to(device).eval()
 
 
 class MemCrops(Dataset):
@@ -155,9 +95,16 @@ def train(device, smoke=False):
                     num_workers=0)
     dac, norm, mel = FrozenDAC(device), LatentNorm().to(device), MultiResMel().to(device)
     resume = LAST.exists() and not smoke
-    gen = (MemGenerator() if resume else init_from(C.CKPT_DIR / C.MG_INIT)).to(device)
-    new = [p for n, p in gen.named_parameters() if n.startswith(("pool.", "null_p"))]
-    old = [p for n, p in gen.named_parameters() if not n.startswith(("pool.", "null_p"))]
+    gen = Generator()
+    init = C.CKPT_DIR / C.MG_INIT if C.MG_INIT else None
+    warm = not resume and init is not None and init.exists()
+    if warm:
+        gen.load_state_dict(torch.load(init, map_location="cpu", weights_only=False)["model"])
+        print(f"warm start from {init.name}")
+    gen = gen.to(device)
+    is_new = lambda n: n.startswith(("pool.", "null_p")) or not (warm or resume)
+    new = [p for n, p in gen.named_parameters() if is_new(n)]
+    old = [p for n, p in gen.named_parameters() if not is_new(n)]
     opt = torch.optim.AdamW([dict(params=new, lr=C.MG_LR_NEW), dict(params=old, lr=C.MG_LR_OLD)],
                             weight_decay=C.WEIGHT_DECAY)
     if resume:
@@ -167,11 +114,19 @@ def train(device, smoke=False):
         print(f"resumed: epoch {epoch}, best val SI-SDR {best:+.2f} dB")
     else:
         rec = dict(epoch=0, **validate(gen, dac, norm, va, device))
-        epoch, best, bad, hist = 0, -99.0, 0, [rec]
-        print("start (pooling untrained)  " + "  ".join(f"{k} {v:.4g}" for k, v in rec.items() if k != "epoch"),
+        rec["score"] = rec["si_sdr"] + C.MG_SCORE_STOI * rec["stoi"]
+        epoch, best, bad, hist = 0, (rec["score"] if warm else -99.0), 0, [rec]
+        print("start  " + "  ".join(f"{k} {v:.4g}" for k, v in rec.items() if k != "epoch"),
               flush=True)
     C.CKPT_DIR.mkdir(parents=True, exist_ok=True)
     max_ep = 1 if smoke else C.MG_EPOCHS
+    ema = {k: v.detach().clone() for k, v in gen.state_dict().items()} if C.MG_EMA else None
+    if resume and ema is not None and "ema" in ck:
+        ema = ck["ema"]
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: (0.1 + 0.9 * 0.5 * (1 + np.cos(np.pi * min(s / max(max_ep * steps, 1), 1)))) if C.MG_COSINE else 1.0)
+    if resume and "sched" in ck:
+        sched.load_state_dict(ck["sched"])
     while epoch < max_ep and bad < C.MG_PATIENCE:
         t0, fl, wl = time.time(), [], []
         for b in tr:
@@ -184,23 +139,37 @@ def train(device, smoke=False):
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(gen.parameters(), C.GRAD_CLIP)
-            opt.step()
+            opt.step(); sched.step()
+            if ema is not None:
+                with torch.no_grad():
+                    for k, v in gen.state_dict().items():
+                        if v.dtype.is_floating_point:
+                            ema[k].lerp_(v, 1 - C.MG_EMA)
+                        else:
+                            ema[k].copy_(v)
             fl.append(flow.item()); wl.append(wave.item())
         epoch += 1
         rec = dict(epoch=epoch, flow=float(np.mean(fl)), wave=float(np.mean(wl)), sec=time.time() - t0)
         if epoch % C.EVAL_EVERY == 0 or smoke:
+            if ema is not None:                                   # validate (and save) the EMA weights
+                live = {k: v.detach().clone() for k, v in gen.state_dict().items()}
+                gen.load_state_dict(ema)
             rec.update(validate(gen, dac, norm, va, device))
-            if rec["si_sdr"] > best:
-                best, bad = rec["si_sdr"], 0
+            score = rec["si_sdr"] + C.MG_SCORE_STOI * rec["stoi"]
+            rec["score"] = score
+            if score > best:
+                best, bad = score, 0
                 if not smoke:
                     torch.save(dict(model=gen.state_dict(), epoch=epoch, best=best), BEST)
             else:
                 bad += 1
+            if ema is not None:
+                gen.load_state_dict(live)
         hist.append(rec)
         print("  ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in rec.items()), flush=True)
         if smoke:
             continue
-        torch.save(dict(model=gen.state_dict(), opt=opt.state_dict(), epoch=epoch, best=best, bad=bad, history=hist),
+        torch.save(dict(model=gen.state_dict(), opt=opt.state_dict(), sched=sched.state_dict(), ema=ema, epoch=epoch, best=best, bad=bad, history=hist),
                    LAST)
         HIST.write_text(json.dumps(hist, indent=1))
     print(f"done: epoch {epoch}, best val SI-SDR {best:+.2f} dB -> {BEST}")
@@ -208,11 +177,11 @@ def train(device, smoke=False):
 
 @torch.no_grad()
 def evaluate(device, max_stimuli=None):
-    """Test stimuli, correct memory (the clean 3 s window used by the ECAPA test: nearest non-overlapping)."""
+    """Test stimuli, correct memory (the nearest 3 s window of the target talker that does not overlap)."""
     from evaluate import score, summary, to8k
     from model import postfilter
     from refiner import mem_wave, windows
-    gen = load_memgen(BEST, device)
+    gen = load_generator(BEST, device)
     dac, norm = FrozenDAC(device), LatentNorm().to(device)
     audio = Audio(("test",))
     audio.items = [i for i in audio.items if i[0] in audio.split("test")[:max_stimuli]]
@@ -238,19 +207,16 @@ def evaluate(device, max_stimuli=None):
             rows.append(r)
         print(f"  {i + len(chunk)}/{len(items)} windows", flush=True)
     s = summary(rows, ["gen", "pf1"])
-    ref = json.loads((C.OUT_DIR / "test_clean_refine_best.json").read_text())
-    ec = {"gen": ref.get("w=1, steps=8, pf=none"), "pf1": ref.get("w=1, steps=8, pf=1")}
-    md = [f"## One encoder-decoder pair: DAC-latent memory (test stimuli, correct memory, {s['n']} windows)", "",
+    md = [f"## Generator, DAC-latent memory (test stimuli, correct memory, {s['n']} windows)", "",
           f"Mixture: SI-SDR {s['mixture']['si_sdr']:+.2f} dB, STOI {s['mixture']['stoi']:.3f}, PESQ "
-          f"{s['mixture']['pesq']:.2f}. 8 Euler steps, w = 1.", "",
-          "| Memory | Output | SI-SDR (dB) | SI-SDRi (dB) | STOI | PESQ | Correct talker |", "|---|---|---|---|---|---|---|"]
+          f"{s['mixture']['pesq']:.2f}. {C.RF_STEPS} Euler steps, w = {C.RF_W:g}.", "",
+          "| Output | SI-SDR (dB) | SI-SDRi (dB) | STOI | PESQ | Correct talker |", "|---|---|---|---|---|---|"]
     for k, name in (("gen", "generator"), ("pf1", "+ fixed post-filter (power 1)")):
-        for mem_name, v in (("DAC latents (new)", s[k]), ("ECAPA (refine_best.pt)", ec[k])):
-            if v:
-                md.append(f"| {mem_name} | {name} | {v['si_sdr']:+.2f} | {v['si_sdri']:+.2f} | {v['stoi']:.3f} | "
-                          f"{v['pesq']:.2f} | {100 * v['acc']:.1f} % |")
+        v = s[k]
+        md.append(f"| {name} | {v['si_sdr']:+.2f} | {v['si_sdri']:+.2f} | {v['stoi']:.3f} | {v['pesq']:.2f} | "
+                  f"{100 * v['acc']:.1f} % |")
     C.OUT_DIR.mkdir(parents=True, exist_ok=True)
-    (C.OUT_DIR / f"test_clean_{C.MG_TAG}.json").write_text(json.dumps(dict(dac=s, ecapa=ec), indent=1), encoding="utf-8")
+    (C.OUT_DIR / f"test_clean_{C.MG_TAG}.json").write_text(json.dumps(s, indent=1), encoding="utf-8")
     (C.OUT_DIR / f"test_clean_{C.MG_TAG}.md").write_text("\n".join(md), encoding="utf-8")
     print("\n".join(md))
 

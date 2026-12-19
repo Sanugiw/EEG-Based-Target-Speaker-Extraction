@@ -14,6 +14,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .rep import RepDWConv, RepLinear, reparameterize
+
 
 def sinusoid(t, dim=128, scale=1000.0):
     half = dim // 2
@@ -61,13 +63,18 @@ class FiLM(nn.Module):
 
 
 class TCNBlock(nn.Module):
-    def __init__(self, d, d_exp, kernel, dilation, d_cond, film_init, dropout=0.0):
+    def __init__(self, d, d_exp, kernel, dilation, d_cond, film_init, dropout=0.0, rep=None):
         super().__init__()
         self.drop = nn.Dropout(dropout)
         self.film = FiLM(d, d_cond, film_init)
-        self.pw1 = nn.Linear(d, d_exp)
-        self.dw = nn.Conv1d(d_exp, d_exp, kernel, dilation=dilation, groups=d_exp)
-        self.pw2 = nn.Linear(d_exp, d)
+        if rep:                                                     # train-time overparameterization (rep.py)
+            self.pw1 = RepLinear(d, d_exp, rep["lin_branches"], rep["lin_expand"])
+            self.dw = RepDWConv(d_exp, kernel, dilation, rep["conv_branches"])
+            self.pw2 = RepLinear(d_exp, d, rep["lin_branches"], rep["lin_expand"])
+        else:
+            self.pw1 = nn.Linear(d, d_exp)
+            self.dw = nn.Conv1d(d_exp, d_exp, kernel, dilation=dilation, groups=d_exp)
+            self.pw2 = nn.Linear(d_exp, d)
         self.pad = (kernel - 1) * dilation
 
     def forward(self, x, cond, cache=None):
@@ -155,20 +162,39 @@ class DirectFlow(nn.Module):
         super().__init__()
         m = cfg["model"]
         d = m["width"]
-        self.inp = nn.Linear(latent_dim, d)
+        rep = m.get("rep") if (m.get("rep") or {}).get("enabled") else None
+        self.inp = RepLinear(latent_dim, d, rep["lin_branches"], rep["lin_expand"]) if rep else nn.Linear(latent_dim, d)
+        if m.get("cue", "eeg") == "oracle":                         # ceiling run: true attended side, not EEG
+            self.oracle = nn.Embedding(2, cond_dim)
         self.temb = nn.Sequential(nn.Linear(256, d), nn.SiLU(), nn.Linear(d, d))
         self.hproj = nn.Linear(cond_dim, d)
         self.film_in = FiLM(d, d, m["film_init"])
         p = m.get("dropout", 0.0)
-        self.blocks = nn.ModuleList(TCNBlock(d, m["expansion"], m["kernel"], dl, d, m["film_init"], p)
+        self.blocks = nn.ModuleList(TCNBlock(d, m["expansion"], m["kernel"], dl, d, m["film_init"], p, rep)
                                     for dl in m["dilations"])
         self.s4d_after = list(m["s4d_after"])
         self.s4d = nn.ModuleList(S4DLayer(d, m["s4d_state"], p) for _ in self.s4d_after)
         self.ln_out = nn.LayerNorm(d)
-        self.head = nn.Linear(d, latent_dim)
-        nn.init.normal_(self.head.weight, 0, m["head_init"])
-        nn.init.zeros_(self.head.bias)
+        if rep:
+            self.head = RepLinear(d, latent_dim, rep["lin_branches"], rep["lin_expand"], out_std=m["head_init"])
+        else:
+            self.head = nn.Linear(d, latent_dim)
+            nn.init.normal_(self.head.weight, 0, m["head_init"])
+            nn.init.zeros_(self.head.bias)
         self.smoother = Smoother(m["a_min"], m["a_max"], m["memory"])
+
+    def reparameterize(self):
+        """Fold every train-time branch into one plain layer (testing / streaming); exact in eval mode."""
+        return reparameterize(self)
+
+    def cue(self, c, p, lab50=None):
+        """Oracle ceiling run: c = embedding of the true attended side, p = 1 at true switches."""
+        if not hasattr(self, "oracle"):
+            return c, p
+        lab = lab50[:, -c.shape[1]:].clamp_min(0)
+        sw = torch.zeros_like(lab, dtype=c.dtype)
+        sw[:, 1:] = (lab[:, 1:] != lab[:, :-1]).to(c.dtype)
+        return self.oracle(lab).to(c.dtype), sw
 
     def cond(self, t, r, h):
         e = self.temb(torch.cat([sinusoid(t), sinusoid(r)], -1))          # (B, d): flow times

@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(sed -i '/^import copy$/d' hmm.py)",
+      "Bash(../../.venv/bin/python hmm.py --runs gru_mel cde_env)",
+      "Bash(.venv/bin/python results/Encoder_NODE/slides/make_proposed_encoder_slide.py)"
+    ],
+    "additionalDirectories": [
+      "/home/sanugi/results/Encoder_NODE/logs"
+    ]
+  }
+}

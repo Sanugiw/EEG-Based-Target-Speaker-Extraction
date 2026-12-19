@@ -30,7 +30,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from scipy.signal import firwin
 
-import config as C
+if __package__:
+    from . import config as C
+else:
+    import config as C
 
 
 def cpad(x, n):
@@ -185,11 +188,16 @@ class EarHead(nn.Module):
         self.gru = nn.GRU(32, 32, batch_first=True)
         self.out = nn.Sequential(nn.LayerNorm(32 + C.D_FAST), nn.Linear(32 + C.D_FAST, 1))
 
-    def forward(self, eeg, zf_full):
+    def lateralization(self, eeg):
         bp = band_power(eeg, self.taps, self.avg_n)
-        lat = (bp[:, self.left] - bp[:, self.right]).flatten(1, 2).transpose(1, 2)
+        return (bp[:, self.left] - bp[:, self.right]).flatten(1, 2).transpose(1, 2)
+
+    def readout(self, lat, zf_full):
         h, _ = self.gru(self.lat(lat))
         return self.out(torch.cat([h, zf_full], -1))[..., 0]
+
+    def forward(self, eeg, zf_full):
+        return self.readout(self.lateralization(eeg), zf_full)
 
 
 class SpectralBranch(nn.Module):

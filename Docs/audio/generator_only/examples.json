@@ -1,0 +1,38 @@
+[
+ {
+  "example": 1,
+  "stimulus": "mix_005.wav",
+  "start_s": 0.0,
+  "target": "left ear",
+  "steps": 8,
+  "mixture_sisdr": -0.7747066020965576,
+  "generator_sisdr": -0.2324444204568863
+ },
+ {
+  "example": 2,
+  "stimulus": "mix_021.wav",
+  "start_s": 38.0,
+  "target": "left ear",
+  "steps": 8,
+  "mixture_sisdr": 1.1316051483154297,
+  "generator_sisdr": 4.602213382720947
+ },
+ {
+  "example": 3,
+  "stimulus": "mix_045.wav",
+  "start_s": 18.0,
+  "target": "right ear",
+  "steps": 8,
+  "mixture_sisdr": 1.2122124433517456,
+  "generator_sisdr": 2.9004838466644287
+ },
+ {
+  "example": 4,
+  "stimulus": "mix_059.wav",
+  "start_s": 56.0,
+  "target": "right ear",
+  "steps": 8,
+  "mixture_sisdr": -1.0258760452270508,
+  "generator_sisdr": 3.2672605514526367
+ }
+]

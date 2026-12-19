@@ -1,4 +1,9 @@
-"""Brain side of NeuroDAC-Flow: listens, the stay/switch filter and the NODE_V2 margin of voice A against voice B.
+"""Brain side of NeuroDAC-Flow.
+
+Two decoders are supported:
+  * NODE_V2 matcher + stay/switch filter (the original implementation below).
+  * SGAD's LOAO FCTNet + causal HSMM probabilities, aligned to the NeuroDAC decision grid.  FCTNet predicts
+    attended left/right side, which is mapped to the stable male/female generator slots using AASD trial metadata.
 
 Copied from src/switch_tse (switch.py, evaluate.py), reused as they are:
     listens      cache/Encoder_NODE/listens.json (179/184 segments per subject x EEG trial), the shared split
@@ -13,6 +18,7 @@ The filter runs in the "played voice" frame: index 0 = the listener attends the 
 the played voice (A <-> B) and the posterior with it.
 """
 import json
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -85,6 +91,73 @@ class LoopState:
 
 def guidance(p_other, gamma):
     return np.ones_like(p_other) if gamma == 0 else np.clip(1 - 2 * p_other, 0, 1) ** gamma
+
+
+class FCTNetDecisions:
+    """Out-of-audio-fold FCTNet + causal-HSMM posteriors exported by src/sgad/export_decisions.py.
+
+    SGAD windows are 1 s long with a 0.2 s hop.  At a NeuroDAC decision time only windows whose right edge is
+    not in the future are used, which keeps this adapter causal.  ``source`` may point at another listen for the
+    shuffled-decision control; its posterior is sampled on the destination listen's time grid.
+    """
+
+    def __init__(self, path=None):
+        self.path = Path(path or C.SGAD_DECISIONS)
+        if not self.path.exists():
+            raise FileNotFoundError(f"{self.path} missing; run src/sgad/export_decisions.py")
+        self.data = np.load(self.path)
+
+    @staticmethod
+    def key(l):
+        # Encoder_NODE trials are zero-based; the SGAD metadata retains the MATLAB one-based trial number.
+        return f"{l['subject']}_trial{l['trial'] + 1:02d}"
+
+    def align(self, listen, source=None):
+        src = source or listen
+        key = self.key(src)
+        starts = self.data[f"{key}__starts"].astype(np.float64)
+        ends = (starts + 128.0) / C.EEG_FS
+        p = self.data[f"{key}__p_right"].astype(np.float64)
+        grid = listen["times"].astype(np.float64)
+        idx = np.searchsorted(ends, grid, side="right") - 1
+        out = np.full(len(grid), 0.5, np.float64)
+        valid = idx >= 0
+        out[valid] = p[np.minimum(idx[valid], len(p) - 1)]
+        return out
+
+    def batch(self, listens, sources=None):
+        src = sources or listens
+        if len(src) != len(listens):
+            raise ValueError("sources must have one listen per destination listen")
+        return np.stack([self.align(l, s) for l, s in zip(listens, src)])
+
+
+def track_side(p_right, times, theta, refractory_s, gamma):
+    """Hysteretic left/right tracker driven by calibrated P(right).
+
+    Returns the played physical side, confidence gate, and posterior probability of the side not being played.
+    The first side is chosen from the first posterior rather than randomly because FCTNet is side-aware.
+    """
+    p_right = np.asarray(p_right, np.float64)
+    side = int(p_right[0] >= 0.5)
+    last = -1e9
+    played = np.empty(len(p_right), np.int8)
+    p_other = np.empty(len(p_right), np.float64)
+    for j, (t, pr) in enumerate(zip(times, p_right)):
+        po = pr if side == 0 else 1 - pr
+        if po > theta and t - last >= refractory_s:
+            side, last, po = 1 - side, t, 1 - po
+        played[j], p_other[j] = side, po
+    return played, guidance(p_other, gamma), p_other
+
+
+def sides_to_slots(listens, sides):
+    """Map physical side (0 left, 1 right) to NeuroDAC slot (0 male, 1 female) from trial metadata."""
+    out = []
+    for l, s in zip(listens, sides):
+        # If the male talker is on the left: left->slot 0 and right->slot 1; otherwise the mapping is reversed.
+        out.append(np.asarray(s, np.int8) if l["left_gender"] == "male" else 1 - np.asarray(s, np.int8))
+    return np.stack(out)
 
 
 class Margin:

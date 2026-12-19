@@ -1,0 +1,22 @@
+Use case: infographic-diagram. Create a NEW block diagram for the EEG-only NODE_V2 ear decoder with half-second score averaging. Use the supplied image ONLY as a visual reference for the compact engineering style: a wide 2.4:1 horizontal canvas, plain white, thin dark rounded borders, compact readable sans-serif labels, two pastel-colored rows with a small all-caps heading above each, precise thin arrows, and a narrow purple output panel at right. Do not reuse any architecture or text from the style reference. The graphic is for a research presentation. No giant title, ornaments, icons, extra boxes, or stray arrowheads.
+
+Draw the following graph exactly. Use the quoted labels verbatim, with line breaks as needed.
+
+At the left center place two light slate-blue boxes in sequence:
+"EEG" / "62 channels at 128 Hz"
+"Channel scaling" / "Fit on training trials"
+Connect EEG to Channel scaling with a right-pointing arrow.
+
+Channel scaling branches to BOTH rows at the left. TOP row uses pastel blue and the heading "WAVEFORM BRANCH". Connect these boxes sequentially:
+"Participant adapter" / "62 × 62 channel mixing"
+"Causal multi-scale CNN" / "128 Hz to 64 Hz"
+"Fast GRU" / "64 features per frame"
+
+BOTTOM row uses pastel amber and the heading "BAND-POWER BRANCH". Connect these boxes sequentially:
+"Causal band power" / "Delta, theta, alpha, beta"
+"Left − right power" / "27 mirrored electrode pairs"
+"Lateralization GRU" / "32 features per frame"
+
+The Fast GRU and Lateralization GRU each have one arrow converging into a single pale-lavender "Ear score" box centered vertically to their right. Its second line reads "1 signed score at 64 Hz". Then one dark arrow leads from Ear score to a compact pale-lavender box "0.5 s trailing average" / "Latest 32 scores". There is no other input to the average.
+
+At far right place a narrow purple-framed panel headed "OUTPUT". A single purple arrow from the Average enters its top card, labeled "Attend left or right". The second inset card reads "First decision at 2 s" / "Then every 1 s". A small footer inside the panel reads "74.93% on unseen mixtures" / "Scored every 2 s". The timing card has no arrow from the output direction card. Use no other text. Scientific accuracy: the participant adapter is only on the blue branch; both branches read the same scaled EEG, and the two GRUs only meet at the ear score. Keep all components legible and leave a small border of white space.

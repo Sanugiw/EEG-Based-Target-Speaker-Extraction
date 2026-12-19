@@ -250,6 +250,7 @@ def main():
         raise RuntimeError("conditioner checkpoint differs from training")
     model = flow.ema if a.weights == "ema" else flow.model
     model.load_state_dict(ck[a.weights])
+    model.reparameterize()                       # fold train-time branches (no-op without --rep)
     model.eval()
     data = load_data(base, ROOT / base["paths"]["cache"] / "eeg_feats.npy")
     out = ROOT / cfg["paths"]["results"] / a.run_id / f"{a.split}_{Path(a.ckpt).stem}_{a.weights}"

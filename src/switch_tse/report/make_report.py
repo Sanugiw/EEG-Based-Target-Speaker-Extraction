@@ -350,6 +350,19 @@ lp = jload(R2 / "test_loop_memgen_best_dacmem_refiner.json")
 doc.add_heading("6.4 Closed loop", level=2)
 if lp:
     loop_table_doc(lp)
+    d = lp["decisions"]
+    bullet(f" With the true memory the refiner gives {db(lp['oracle_rf']['si_sdri'])} over whole listens (against "
+           f"{db(lp['oracle_pf']['si_sdri'])} with the fixed post-filter). This is less than the "
+           f"{db(rf['refiner']['si_sdri']) if rf else '+10.5 dB'} on separate 4 s windows: streaming keeps only the newest "
+           "second of each window, which has no later context (the likely reason).", "The extractor works.")
+    bullet(f" The memory follows the attended talker {pct(d['acc'])} of the time. The filter commits "
+           f"{d['switches_per_trial']:.1f} times per trial against {d['true_per_trial']:.1f} true switches, and "
+           f"{d['false_per_trial']:.1f} of these are false, so the hard outputs lose on wrong-talker segments.",
+           "The switching is at chance.")
+    bullet(f" The gate sees that the decisions are uncertain and keeps the guidance weight low (mean "
+           f"{lp['mean_w']:.2f}), so the gated output stays close to the mixture "
+           f"({db(lp['gated']['si_sdri'])} SI-SDRi). Better extraction cannot raise this number until the memory is right "
+           "more often (Section 6.5).", "The gate protects the output but cannot add to it.")
 else:
     pending("the closed loop of version 2 (queued after the refiner; about 23:30 tonight)")
 

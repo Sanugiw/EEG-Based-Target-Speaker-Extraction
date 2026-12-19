@@ -11,7 +11,7 @@ The fixed post-filter applies mask |E| / (|E| + |X - E|) (E = generator output, 
 The refiner learns that mask instead: input per time-frequency bin = log |X|, log |E|, log |X - E| (minus the
 utterance mean of log |X|), the fixed mask, and the phase difference of E and X (cos, sin); RF_CH channels through
 residual 3x3 convolutions with growing dilation in frequency and time, each FiLM-conditioned on the talker memory
-(the generator's pooled DAC-latent memory vector, C.HIDDEN-d; no ECAPA);
+(the generator's pooled DAC-latent memory vector, C.HIDDEN-d);
 output = a complex correction added to the fixed mask (zero at the start, so training starts at the fixed
 post-filter). Output = mask x mixture STFT -> iSTFT. Loss: -SI-SDR against the target talker (16 kHz).
 Only the attended talker comes out; nothing else is extracted or gated. The generator stays as it is.
@@ -28,12 +28,64 @@ from torch.utils.data import DataLoader, Dataset
 
 import config as C
 from data import Audio
-from memgen import MEM_N, load_memgen
-from model import FrozenDAC, LatentNorm, sample, si_sdr
+from memgen import MEM_N
+from model import FrozenDAC, LatentNorm, load_generator, sample, si_sdr
 
 N = int(C.WIN_S * C.SR)
-CACHE = {s: C.CACHE_DIR / f"{C.RF_TAG}_{s}.npz" for s in ("train", "val", "smoke")}
+CACHE = {s: C.CACHE_DIR / f"{C.RF_CACHE}_{s}.npz" for s in ("train", "val", "smoke")}
 BEST, LAST, HIST = (C.CKPT_DIR / f"{C.RF_TAG}_{n}" for n in ("best.pt", "last.pt", "history.json"))
+
+
+# ================================================================ perceptual loss (RF_LOSS=perc): PESQ / STOI proxies
+_BANDS = {}
+
+
+def _stoi_bands(device):
+    """15 one-third-octave band matrix (150 Hz ... ), STFT 512 at 16 kHz -> (15, 257)."""
+    if device not in _BANDS:
+        f = torch.linspace(0, C.SR / 2, 257)
+        cf = 150 * 2 ** (torch.arange(15) / 3)
+        lo, hi = cf / 2 ** (1 / 6), cf * 2 ** (1 / 6)
+        _BANDS[device] = ((f[None] >= lo[:, None]) & (f[None] < hi[:, None])).float().to(device)
+    return _BANDS[device]
+
+
+def stoi_loss(y, t, seg=30, beta=-15.0):
+    """1 - differentiable STOI (short-time objective intelligibility, 16 kHz, no silence removal)."""
+    w = torch.hann_window(512, device=y.device)
+    ey, et = (torch.stft(v.float(), 512, 256, window=w, return_complex=True).abs() ** 2 for v in (y, t))
+    B = _stoi_bands(y.device)
+    ey, et = (torch.sqrt(torch.einsum("kf,bft->bkt", B, e) + 1e-9) for e in (ey, et))
+    ey, et = (e.unfold(2, seg, 1) for e in (ey, et))              # (B, 15, S, 30)
+    ey = ey * (et.norm(dim=-1, keepdim=True) / (ey.norm(dim=-1, keepdim=True) + 1e-9))
+    ey = torch.minimum(ey, et * (1 + 10 ** (-beta / 20)))
+    ey, et = ey - ey.mean(-1, keepdim=True), et - et.mean(-1, keepdim=True)
+    d = (ey * et).sum(-1) / (ey.norm(dim=-1) * et.norm(dim=-1) + 1e-9)
+    return 1 - d.mean((1, 2))
+
+
+def spec_loss(y, t):
+    """Power-compressed complex spectrum + multi-resolution log-Mel L1 (the PESQ-relevant spectral fidelity)."""
+    import torchaudio
+    Y, T = stft(y.float()), stft(t.float())
+    c = 0.3
+    my, mt = Y.abs() + 1e-8, T.abs() + 1e-8
+    comp = (my ** c - mt ** c).abs().mean((1, 2)) + 0.5 * ((my ** c * Y / my) - (mt ** c * T / mt)).abs().mean((1, 2))
+    mel = 0.0
+    for nfft, nm in C.REFINE_MEL:
+        m = torchaudio.transforms.MelSpectrogram(C.SR, nfft, nfft, nfft // 4, n_mels=nm).to(y.device)
+        mel = mel + (torch.log(m(y.float()) + 1e-5) - torch.log(m(t.float()) + 1e-5)).abs().mean((1, 2))
+    return comp, mel / len(C.REFINE_MEL)
+
+
+def refiner_loss(y, t):
+    """-> (loss per item, dict of parts). RF_LOSS=sisdr is the original objective."""
+    s = si_sdr(y, t).clamp(max=40)
+    if C.RF_LOSS != "perc":
+        return -s, {}
+    st, (comp, mel) = stoi_loss(y, t), spec_loss(y, t)
+    loss = C.RF_W_SISDR * (-s) + C.RF_W_STOI * st + C.RF_W_COMP * comp + C.RF_W_MEL * mel
+    return loss, dict(sisdr=s.mean().item(), stoi=(1 - st).mean().item(), comp=comp.mean().item(), mel=mel.mean().item())
 
 
 def stft(x):
@@ -130,7 +182,7 @@ def generate(items, audio, gen, dac, norm, device, seed=C.SEED, batch=16):
 
 
 def build_cache(device, smoke=False):
-    gen = load_memgen(C.CKPT_DIR / C.RF_GEN, device)
+    gen = load_generator(C.CKPT_DIR / C.RF_GEN, device)
     dac, norm = FrozenDAC(device), LatentNorm().to(device)
     audio = Audio(("train", "val"))
     rng = np.random.default_rng(C.SEED)
@@ -177,15 +229,16 @@ class Windows(Dataset):
 @torch.no_grad()
 def validate(net, loader, device):
     net.eval()
-    r, p, g = [], [], []
+    r, p, g, vl, vs = [], [], [], [], []
     for b in loader:
         mix, est, tgt, c = (b[k].to(device) for k in ("mix", "est", "tgt", "c"))
         y = net(mix, est, c)
+        vl.append(refiner_loss(y, tgt)[0]); vs.append(1 - stoi_loss(y, tgt))
         r.append(si_sdr(y, tgt)); g.append(si_sdr(est, tgt))
         p.append(si_sdr(Refiner.fixed(mix, est), tgt))
     net.train()
     cat = lambda v: torch.cat(v).clamp(-30, 30).mean().item()
-    return dict(refiner=cat(r), fixed_pf=cat(p), gen=cat(g))
+    return dict(refiner=cat(r), fixed_pf=cat(p), gen=cat(g), loss=torch.cat(vl).mean().item(), stoi_proxy=torch.cat(vs).mean().item())
 
 
 def _fixed(mix, est):
@@ -207,12 +260,12 @@ def train(device, smoke=False):
     net = Refiner().to(device)
     opt = torch.optim.AdamW(net.parameters(), lr=C.RF_LR, weight_decay=C.RF_WD)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, C.RF_EPOCHS * steps)
-    hist, best, bad, ep0 = [], -99.0, 0, 0
+    hist, best, bad, ep0 = [], -1e9, 0, 0
     if LAST.exists() and not smoke:
         ck = torch.load(LAST, map_location="cpu", weights_only=False)
         net.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"]); sched.load_state_dict(ck["sched"])
         hist, best, bad, ep0 = ck["hist"], ck["best"], ck["bad"], ck["epoch"]
-        print(f"resumed at epoch {ep0} (best val SI-SDR {best:+.2f} dB)")
+        print(f"resumed at epoch {ep0} (best score {best:+.3f})")
     if ep0 and (bad >= C.RF_PATIENCE or ep0 >= C.RF_EPOCHS):
         print("already finished"); return
     if not hist:
@@ -226,7 +279,7 @@ def train(device, smoke=False):
         t0, tot = time.time(), 0.0
         for b in tr:
             mix, est, tgt, c = (b[k].to(device, non_blocking=True) for k in ("mix", "est", "tgt", "c"))
-            loss = -si_sdr(net(mix, est, c), tgt).clamp(max=40).mean()
+            loss = refiner_loss(net(mix, est, c), tgt)[0].mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 5.0)
@@ -235,10 +288,11 @@ def train(device, smoke=False):
         v = validate(net, va, device)
         rec = dict(epoch=ep, train_si_sdr=-tot / steps, sec=time.time() - t0, **v)
         hist.append(rec)
-        better = v["refiner"] > best
-        best, bad = (v["refiner"], 0) if better else (best, bad + 1)
+        score = -v["loss"] if C.RF_LOSS == "perc" else v["refiner"]       # selection: val objective
+        better = score > best
+        best, bad = (score, 0) if better else (best, bad + 1)
         print(f"epoch {ep}  train {rec['train_si_sdr']:+.2f}  val refiner {v['refiner']:+.2f} (fixed "
-              f"{v['fixed_pf']:+.2f}, generator {v['gen']:+.2f}) dB  {rec['sec']:.0f} s" + ("  *" if better else ""),
+              f"{v['fixed_pf']:+.2f}, generator {v['gen']:+.2f}) dB  STOI-proxy {v['stoi_proxy']:.3f}  val loss {v['loss']:.3f}  {rec['sec']:.0f} s" + ("  *" if better else ""),
               flush=True)
         if smoke:
             continue
@@ -249,7 +303,7 @@ def train(device, smoke=False):
         HIST.write_text(json.dumps(hist, indent=1))
         if bad >= C.RF_PATIENCE:
             break
-    print(f"done: best val SI-SDR {best:+.2f} dB -> {BEST}")
+    print(f"done: best score {best:+.3f} -> {BEST}")
 
 
 def load_refiner(device, path=None):
@@ -260,20 +314,20 @@ def load_refiner(device, path=None):
     return net.to(device).eval()
 
 
-def evaluate(device, max_stimuli=None):
+def evaluate(device, max_stimuli=None, batch_size=16):
     """Test stimuli with a correct memory (as evaluate.py --mode clean): generator, fixed post-filter, refiner; and
     the refiner given the OTHER talker's memory (it must follow the memory, not pick a talker by itself)."""
     from evaluate import score, summary, to8k
-    gen = load_memgen(C.CKPT_DIR / C.RF_GEN, device)
+    gen = load_generator(C.CKPT_DIR / C.RF_GEN, device)
     dac, norm, net = FrozenDAC(device), LatentNorm().to(device), load_refiner(device)
     audio = Audio(("test",))
     audio.items = [i for i in audio.items if i[0] in audio.split("test")[:max_stimuli]]
     items = windows(audio, "test", 1, None)
-    est, pool = generate(items, audio, gen, dac, norm, device)
+    est, pool = generate(items, audio, gen, dac, norm, device, batch=batch_size)
     rows = []
     with torch.no_grad():
-        for i in range(0, len(items), 16):
-            chunk = items[i:i + 16]
+        for i in range(0, len(items), batch_size):
+            chunk = items[i:i + batch_size]
             x = np.stack([audio.wav[m][:, a:a + N] for m, a, _, _ in chunk])
             tg = np.array([t for _, _, t, _ in chunk])
             mix = torch.from_numpy(x[:, 0] + x[:, 1]).to(device)
@@ -289,6 +343,8 @@ def evaluate(device, max_stimuli=None):
                 rows.append(r)
             print(f"  scored {i + len(chunk)}/{len(items)}", flush=True)
     s = summary(rows, ["gen", "pf1", "refiner"])
+    s["loudness_normalized"] = C.NORMALIZE
+    s["batch_size"] = batch_size
     names = dict(gen="generator (8 steps, w = 1)", pf1="+ fixed post-filter (power 1)", refiner="+ learned refiner")
     md = [f"## Learned refiner, correct memory (test stimuli, 4 s windows every 2 s, both talkers; {s['n']} windows)",
           "", f"Mixture: SI-SDR {s['mixture']['si_sdr']:+.2f} dB, STOI {s['mixture']['stoi']:.3f}, PESQ "
@@ -308,11 +364,14 @@ if __name__ == "__main__":
     ap.add_argument("--eval", action="store_true")
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--max_stimuli", type=int)
+    ap.add_argument("--eval-batch-size", type=int, default=16)
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
+    if a.eval_batch_size < 1:
+        ap.error("--eval-batch-size must be positive")
     if a.cache:
         build_cache(a.device, a.smoke)
     elif a.eval:
-        evaluate(a.device, a.max_stimuli)
+        evaluate(a.device, a.max_stimuli, a.eval_batch_size)
     else:
         train(a.device, a.smoke)

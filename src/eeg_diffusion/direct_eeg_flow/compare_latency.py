@@ -73,6 +73,7 @@ def main():
                     weights_only=False)
     flow = Flow(ck["cfg"], base, dev)
     flow.ema.load_state_dict(ck["ema"])
+    flow.ema.reparameterize()                       # fold train-time branches (no-op without --rep)
     m = flow.ema.eval()
     pb = {k: v.to(dev) for k, v in collate([Panel(data, ck["cfg"], "val", 8).c.get(li, s0)]).items()}
 

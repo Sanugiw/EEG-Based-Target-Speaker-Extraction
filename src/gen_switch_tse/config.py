@@ -23,6 +23,7 @@ NODE_CACHE = ROOT / "cache" / "Encoder_NODE"         # READ ONLY: EEG + listens.
 ST_CKPT = ROOT / "checkpoints" / "switch_tse" / "v2"     # refine_best.pt (generator warm start), filter_*.pt
 ST_CACHE = ROOT / "cache" / "switch_tse" / "v2"          # ecapa.npz, latent_stats.npz, mel_stats.npz, evidence_*.npz
 ST_OUT = ROOT / "results" / "switch_tse" / "v2"          # switch_oracle_*.json (filter thresholds fitted on val)
+SGAD_DECISIONS = ROOT / "cache" / "sgad" / "decisions_fctnet_loao_mel_hsmm.npz"
 INIT_CANDIDATES = [ST_CKPT / "refine_best.pt",       # lanes start as switch_tse's single-voice generator: the first
                    ST_CKPT / "best.pt",              # file that exists (refine_best.pt / best.pt were deleted on
                    ST_CKPT / "memgen_best.pt"]       # 10 Dec 18:30; memgen_best.pt: the same network with a DAC-latent
@@ -72,13 +73,13 @@ HIDDEN, HEADS, BLOCKS = 640, 10, 12                  # = switch_tse v2, so its w
 DROPOUT = 0.1
 XBAND_F = 25                                         # cross-lane attention band: +-0.5 s
 
-BATCH_SIZE = 8                                       # mixtures per step (16 lane sequences)
+BATCH_SIZE = 4                                       # mixtures per step (fits ~7 GB beside other jobs)
 LR = 5e-5                                            # pre-trained parts (warm start)
 LR_NEW = 2e-4                                        # new parts (cross-lane, memory attention)
 WEIGHT_DECAY = 1e-2
 WARMUP_STEPS = 300
 EPOCHS = 30
-STEPS_PER_EPOCH = 400
+STEPS_PER_EPOCH = 800
 PATIENCE = 8                                         # epochs without a better val SI-SDR
 GRAD_CLIP = 1.0
 N_VAL_CROPS = 48                                     # fixed validation mixtures (both lanes scored)
@@ -139,3 +140,12 @@ MEM_DISTINCT = 0.6                                   # confident block: cos(phot
 COLLAPSE_COS, COLLAPSE_BLOCKS = 0.8, 3               # photos this similar for this many blocks -> bootstrap again
 XFADE_S = 0.05
 LOOP_BATCH = 8                                       # stimuli streamed in parallel
+
+# FCTNet + causal HSMM adapter.  SGAD predicts attended physical side; NeuroDAC-Flow's stable slots are ordered
+# by speaker sex on AASD (slot 0 male, slot 1 female), so left_gender maps side decisions to generated slots without
+# consulting the test attention labels or clean reference audio.  Threshold/refractory/gamma are selected on the
+# validation listens by evaluate_fctnet.py.
+FCT_THETA_GRID = (0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80)
+FCT_REFRACTORY_GRID_S = (0.0, 0.5, 1.0, 2.0)
+FCT_GAMMA_GRID = (0.0, 0.25, 0.5, 1.0, 2.0)
+FCT_PRIOR_GAMMA = 0.5                               # fixed before this run: original NODE_V2 player's gate

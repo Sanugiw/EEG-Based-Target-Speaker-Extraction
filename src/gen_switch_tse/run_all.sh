@@ -17,7 +17,8 @@ free=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
 
 # Queued behind the team's two GPU queues (one GPU job at a time): eeg_diffusion/solospeech (run_all.sh + its
 # training) and switch_tse's refiner queue (run_refiner.sh, memgen.py, refiner.py). Then the GPU memory check.
-busy() { pgrep -f "solospeech/run_all.sh|solospeech.train|switch_tse/run_refiner.sh|memgen.py|refiner.py" >/dev/null; }
+# Also behind switch_tse/run_version2.sh (its closed-loop evaluation, diagnosis and report run first).
+busy() { pgrep -f "solospeech/run_all.sh|solospeech.train|switch_tse/run_refiner.sh|switch_tse/run_version2.sh|memgen.py|refiner.py" >/dev/null; }
 while busy; do
   log "queued: waiting for the solospeech and switch_tse refiner jobs to finish ($(nvidia-smi --query-gpu=memory.free --format=csv,noheader) free)"
   sleep 600
@@ -27,9 +28,9 @@ log "solospeech and switch_tse refiner jobs finished"
 log "data cache"
 bash queue_gpu.sh 2000 $PY data.py
 log "generator (warm start from switch_tse v2)"
-[ -f "$CK/GEN_DONE" ] || { bash queue_gpu.sh 8000 $PY train.py --stage gen && touch "$CK/GEN_DONE"; }
+[ -f "$CK/GEN_DONE" ] || { bash queue_gpu.sh 7500 $PY train.py --stage gen; touch "$CK/GEN_DONE"; }
 log "cleaner"
-[ -f "$CK/CLEANER_DONE" ] || { bash queue_gpu.sh 5000 $PY train.py --stage cleaner && touch "$CK/CLEANER_DONE"; }
+[ -f "$CK/CLEANER_DONE" ] || { bash queue_gpu.sh 5000 $PY train.py --stage cleaner; touch "$CK/CLEANER_DONE"; }
 log "test evaluation"
 bash queue_gpu.sh 5000 $PY evaluate.py --mode all
 log "finished"

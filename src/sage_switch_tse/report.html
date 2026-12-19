@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SAGE-switch for switch_tse: report</title>
+<style>
+  body{font:16px/1.55 system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#1d2330}
+  h1{font-size:1.9rem;margin-bottom:.2rem} h2{margin-top:2.2rem;border-bottom:2px solid #e3e6ee;padding-bottom:.2rem}
+  h3{margin-top:1.4rem} .sub{color:#5a6275;margin-top:0}
+  table{border-collapse:collapse;width:100%;margin:.8rem 0;font-size:.93rem}
+  th,td{border:1px solid #d9dde8;padding:.35rem .55rem;text-align:left} th{background:#f2f4f9}
+  td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+  .box{background:#f6f8fc;border-left:4px solid #3b6fd4;padding:.6rem .9rem;margin:1rem 0}
+  .warn{background:#fff7ec;border-left:4px solid #d98a1f;padding:.6rem .9rem;margin:1rem 0}
+  .bar{display:flex;align-items:center;margin:.25rem 0;font-size:.9rem}
+  .bar span.l{width:300px} .bar div{height:16px;border-radius:3px;background:#3b6fd4} .bar b{margin-left:.5rem;font-weight:600}
+  .bar.g div{background:#9aa3b8} .bar.o div{background:#d98a1f}
+  svg text{font:13px system-ui,sans-serif} code{background:#eef0f6;padding:0 .25rem;border-radius:3px}
+  figure{margin:1rem 0} figcaption{color:#5a6275;font-size:.9rem}
+</style>
+</head>
+<body>
+
+<h1>SAGE-switch for switch_tse</h1>
+<p class="sub">Adding SAGE's switch-detection mechanism to switch_tse's switching block, evaluated on the AASD dataset. Code: <code>src/sage_switch_tse</code>.</p>
+
+<h2>1. Summary</h2>
+<div class="box">
+<b>Goal.</b> switch_tse extracts the attended talker well when it is told who that is, but it cannot track the listener's attention switches. We built a new switching block that uses SAGE's switch-detection ideas and tested it with switch_tse's own protocol.<br><br>
+<b>Findings.</b>
+<ol>
+<li><b>Switch detection is clearly better.</b> Event F1 rises from 0.49 to 0.71, and it still works on listeners the model never saw (F1 0.64).</li>
+<li><b>Extraction does not improve with side-free evidence.</b> The block still cannot tell <i>which</i> talker is attended on new stimuli (AUC about 0.55), so memory accuracy stays near chance (51 %).</li>
+<li><b>The only strong "which talker" cue is left/right lateralisation</b> (SAGE's α head). It lifts accuracy to about 66 % and gated SI-SDRi to +2.2 dB, but it is the confound to avoid: it partly reads eye/frontal activity and does not transfer reliably between listeners.</li>
+</ol>
+</div>
+
+<h2>2. Background</h2>
+<p><b>AASD dataset.</b> 18 subjects listen to 60 s dichotic mixtures of two talkers and switch attention between the left and right ear about 5 times per trial while 62-channel EEG is recorded at 128 Hz. The switch times are known from markers.</p>
+<p><b>switch_tse.</b> A flow-matching generator extracts the attended talker from a mono mixture. A <i>switching module</i> decides, every 0.25 s, whether the listener still attends the talker held in a memory. Its two inputs come from one EEG encoder (NODE_V2):</p>
+<ul>
+<li><b>Hazard h(t):</b> "a switch is happening now" (<i>when</i>).</li>
+<li><b>Matching margin:</b> does the EEG match voice A or voice B over the last 2 s (<i>which talker</i>).</li>
+</ul>
+<p>A stay/switch filter combines them. Its measured weakness is that the margin has AUC 0.75 on training stimuli but only about 0.55 on new ones, and the hazard catches only 4 % of true switches.</p>
+<p><b>SAGE</b> (Wang et al., 2026) is a switch-aware gating framework with four ideas we reuse: (1) a switch probability p<sub>sw</sub>(t), (2) latency-compensated alignment of the EEG, (3) MC-dropout uncertainty, and (4) a temperature-based soft gate that is smoother near switches.</p>
+
+<h2>3. What was built</h2>
+<figure>
+<svg viewBox="0 0 880 330" width="100%" role="img" aria-label="Block diagram of the new switching block">
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#445"/></marker></defs>
+  <g fill="#f2f4f9" stroke="#445">
+    <rect x="10" y="20" width="110" height="46" rx="6"/>
+    <rect x="165" y="20" width="170" height="60" rx="6" fill="#e3edff" stroke="#3b6fd4"/>
+    <rect x="10" y="150" width="110" height="46" rx="6"/>
+    <rect x="165" y="140" width="170" height="60" rx="6"/>
+    <rect x="165" y="225" width="170" height="60" rx="6" fill="#fff1de" stroke="#d98a1f"/>
+    <rect x="390" y="75" width="190" height="110" rx="6" fill="#e3edff" stroke="#3b6fd4"/>
+    <rect x="630" y="60" width="150" height="50" rx="6"/>
+    <rect x="630" y="140" width="150" height="50" rx="6"/>
+    <rect x="800" y="95" width="72" height="60" rx="6"/>
+  </g>
+  <g fill="none" stroke="#445" marker-end="url(#a)">
+    <path d="M120 43H165"/><path d="M335 50H365V105H390"/><path d="M120 173H165"/><path d="M335 170H365V140H390"/>
+    <path d="M335 255H365V165H390" stroke="#d98a1f"/><path d="M120 43V230H165" stroke="#d98a1f" stroke-dasharray="4 3"/>
+    <path d="M580 130H605V85H630"/><path d="M580 130H605V165H630"/><path d="M780 85H790V115H800"/><path d="M780 165H790V135H800"/>
+  </g>
+  <text x="20" y="48">EEG</text>
+  <text x="172" y="42" font-weight="600">SAGE-switch detector</text><text x="172" y="62">p_sw(t), uncertainty u(t)</text>
+  <text x="18" y="170">Mixture</text><text x="18" y="186">+ 2 voices</text>
+  <text x="172" y="162" font-weight="600">NODE_V2 matcher</text><text x="172" y="182">margin: voice A vs B</text>
+  <text x="172" y="247" font-weight="600">α ear head</text><text x="172" y="267">left/right (lateralised,</text><text x="172" y="281">separate variant)</text>
+  <text x="400" y="100" font-weight="600">Stay/switch filter</text><text x="400" y="120">(semi-Markov, dwell age)</text>
+  <text x="400" y="145">hazard ← p_sw, trusted by u</text><text x="400" y="165">evidence ← margins</text>
+  <text x="640" y="82" font-weight="600">Talker memory</text><text x="640" y="100">flips on commit</text>
+  <text x="640" y="162" font-weight="600">Soft gate w(t)</text><text x="640" y="180">σ(α/(τ0+λp+μu))</text>
+  <text x="803" y="120">Output</text><text x="803" y="138">(1−w)·mix</text><text x="803" y="152">+w·talker</text>
+</svg>
+<figcaption>Figure 1. The new switching block. Blue = new; orange = the lateralised variant only. The generator and refiner of switch_tse are unchanged.</figcaption>
+</figure>
+
+<h3>3.1 The SAGE-switch detector</h3>
+<figure>
+<svg viewBox="0 0 880 150" width="100%" role="img" aria-label="Detector architecture">
+  <defs><marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#445"/></marker></defs>
+  <g fill="#e3edff" stroke="#3b6fd4">
+    <rect x="5" y="40" width="95" height="60" rx="6" fill="#f2f4f9" stroke="#445"/>
+    <rect x="125" y="40" width="130" height="60" rx="6"/><rect x="280" y="40" width="130" height="60" rx="6"/>
+    <rect x="435" y="40" width="85" height="60" rx="6"/><rect x="545" y="40" width="150" height="60" rx="6"/>
+    <rect x="720" y="20" width="150" height="45" rx="6"/><rect x="720" y="80" width="150" height="45" rx="6" fill="#fff1de" stroke="#d98a1f"/>
+  </g>
+  <g fill="none" stroke="#445" marker-end="url(#b)">
+    <path d="M100 70H125"/><path d="M255 70H280"/><path d="M410 70H435"/><path d="M520 70H545"/><path d="M695 70H708V42H720"/><path d="M695 70H708V102H720"/>
+  </g>
+  <text x="14" y="66">EEG</text><text x="14" y="84">62 ch, 128 Hz</text>
+  <text x="132" y="62" font-weight="600">Feature extractor</text><text x="132" y="80">2 causal convs</text><text x="132" y="94">62→32→64, BN, GELU</text>
+  <text x="287" y="62" font-weight="600">Latency alignment</text><text x="287" y="80">softmax over shifts</text><text x="287" y="94">0 – 0.25 s (causal)</text>
+  <text x="442" y="66" font-weight="600">Pool ×8</text><text x="442" y="84">→ 16 Hz</text>
+  <text x="552" y="62" font-weight="600">Temporal model</text><text x="552" y="80">6 causal TCN blocks</text><text x="552" y="94">dilations 1…32, ~8 s</text>
+  <text x="728" y="40" font-weight="600">p_sw: switch head</text><text x="728" y="56">"switch ~1 s ago"</text>
+  <text x="728" y="100" font-weight="600">α head (optional)</text><text x="728" y="116">left vs right</text>
+</svg>
+<figcaption>Figure 2. Detector architecture (about 59 k parameters). Every layer is causal, so a decision at time T uses only EEG up to T.</figcaption>
+</figure>
+<p><b>Changes from the SAGE paper</b> (all needed for a streaming TSE block): causal convolutions and one-sided latency shifts (SAGE looks ±0.25 s ahead); a longer temporal model so the head sees about 8 s; and the head is trained on explicit switch times, whereas SAGE's switch probability is only learned indirectly through its gate. We also did not implement SAGE's local diffusion step.</p>
+
+<h3>3.2 Training</h3>
+<table>
+<tr><th>Item</th><th>Setting</th></tr>
+<tr><td>Target</td><td>A Gaussian bump (σ 0.5 s) 1.0 s <i>after</i> each true switch, to allow for neural delay. It says that a switch happened, never which ear.</td></tr>
+<tr><td>Loss</td><td>Weighted BCE (positives ×8) + SAGE's switch-aware TV smoothing (0.05) + uncertainty-weighted smoothness (0.05) + α head BCE (0.5)</td></tr>
+<tr><td>Data</td><td>Random 24 s crops; hemisphere-mirror augmentation (the α label flips with it), channel drop 10 %, noise</td></tr>
+<tr><td>Optimiser</td><td>AdamW, lr 1e-3, one-cycle, batch 32, up to 60 epochs, early stopping on validation average precision (patience 10)</td></tr>
+<tr><td>Seeds</td><td>3, averaged (validation AP 0.560 / 0.567 / 0.573)</td></tr>
+<tr><td>Uncertainty</td><td>20 dropout passes at inference; u(t) is the standard deviation of p<sub>sw</sub></td></tr>
+</table>
+
+<h3>3.3 Filter and gate</h3>
+<ul>
+<li><b>Filter.</b> switch_tse's semi-Markov filter tracks the posterior over (talker, time since last switch). The switch probability is <code>σ( h0[age] + w · z(logit p_sw) · exp(−κ·u) + b )</code>: the dwell-age prior h0 plus the detector's signal, trusted less where the uncertainty u is high.</li>
+<li><b>Evidence.</b> The NODE_V2 margin (and, in separate variants, a ridge decoder or the α head) enters as a log-likelihood ratio.</li>
+<li><b>Soft gate.</b> g = σ(α / (τ<sub>0</sub> + λ·p<sub>sw</sub> + μ·u)), where α here is the filter's log-odds of staying with the memory talker. The guidance weight is w = (2g−1)<sub>+</sub><sup>γ</sup>: softer near likely switches or unreliable EEG.</li>
+<li><b>Fitting (same as switch_tse).</b> The filter scalars, commit threshold, refractory time and gate settings are fitted on the validation listens. The test set is used once.</li>
+</ul>
+
+<h3>3.4 The "which talker" attempts</h3>
+<ul>
+<li><b>NODE_V2 margin</b> (switch_tse's own, unchanged).</li>
+<li><b>Ridge envelope decoder (new).</b> A per-subject linear model maps lagged 0.5–4 Hz EEG (lags 0–0.5 s) to the attended talker's speech envelope. Fitted on train stimuli only; ridge strength and window chosen on validation.</li>
+<li><b>α head (new, lateralised).</b> SAGE's left/right bias, trained on left/right labels.</li>
+</ul>
+
+<h2>4. Evaluation protocol</h2>
+<ul>
+<li><b>Split (same as switch_tse).</b> Stimulus-disjoint: 792 train / 144 validation / 144 test listens. All 18 subjects appear in every split; only the stimuli are new.</li>
+<li><b>Oracle extractor.</b> Output = (1−w)·mixture + w·memory talker using the clean streams, scored per attention segment at 8 kHz. This isolates the switching block from generator quality; the real closed loop was not run.</li>
+<li><b>Metrics.</b>
+  <i>Memory accuracy</i>: is the talker in memory the attended one (chance 50 %).
+  <i>Acc up to flip</i>: the same, allowing a global polarity swap per listen, which measures segmentation quality alone.
+  <i>Sw-F1</i>: switches found within 5 s, with the right new talker.
+  <i>False switches / trial</i>.
+  <i>SI-SDRi</i>: improvement over the mixture in dB, hard (always follow memory) or gated.
+  <i>AUC / event F1</i> of the switch signal alone.</li>
+<li><b>Leave-subjects-out test.</b> Six folds of 3 held-out subjects. The detector is trained, stopped and thresholded on the other 15 subjects and tested on the held-out ones' test stimuli.</li>
+</ul>
+
+<h2>5. Results</h2>
+
+<h3>5.1 Switch detection (test)</h3>
+<div class="bar g"><span class="l">NODE_V2 hazard, AUC</span><div style="width:75.4%"></div><b>0.754</b></div>
+<div class="bar"><span class="l">SAGE-switch p<sub>sw</sub>, AUC</span><div style="width:82.1%"></div><b>0.821</b></div>
+<div class="bar g"><span class="l">NODE_V2 hazard, event F1</span><div style="width:49%"></div><b>0.49</b></div>
+<div class="bar"><span class="l">SAGE-switch, event F1</span><div style="width:70.6%"></div><b>0.71</b></div>
+<p>AUC compares steps within 3 s after a true switch against all other steps. Event F1 uses a causal threshold tuned on validation; precision / recall are 0.72 / 0.70 for SAGE-switch against 0.56 / 0.44 for the baseline hazard.</p>
+
+<h3>5.2 "Which talker" evidence (test AUC)</h3>
+<div class="bar g"><span class="l">NODE_V2 margin</span><div style="width:55.2%"></div><b>0.552</b></div>
+<div class="bar g"><span class="l">Ridge envelope decoder</span><div style="width:53.4%"></div><b>0.534</b></div>
+<div class="bar o"><span class="l">α ear head (lateralised)</span><div style="width:76.4%"></div><b>0.764</b></div>
+<p>The side-free evidence is barely above chance on new stimuli (the ridge decoder is 0.575 on its own training stimuli). Only α is strong, and it is the one that reads lateralisation.</p>
+
+<h3>5.3 Full switching block (unknown starting talker)</h3>
+<table>
+<tr><th>Variant</th><th class="n">Memory acc.</th><th class="n">Acc up to flip</th><th class="n">Sw-F1</th><th class="n">False / trial</th><th class="n">Hard SI-SDRi</th><th class="n">Gated SI-SDRi</th></tr>
+<tr><td>HSMM, no EEG hazard</td><td class="n">50.2 %</td><td class="n">56.5 %</td><td class="n">0.000</td><td class="n">0.0</td><td class="n">+0.07</td><td class="n">+0.00</td></tr>
+<tr><td><b>switch_tse filter (baseline)</b></td><td class="n">50.7 %</td><td class="n">57.3 %</td><td class="n">0.074</td><td class="n">0.3</td><td class="n">−0.24</td><td class="n">+0.25</td></tr>
+<tr><td>SAGE p<sub>sw</sub> + NODE_V2 margin</td><td class="n">51.4 %</td><td class="n">57.2 %</td><td class="n">0.044</td><td class="n">0.1</td><td class="n">+0.13</td><td class="n">+0.41</td></tr>
+<tr><td><b>SAGE-switch, side-free</b> (+ uncertainty, soft gate, NODE_V2 + ridge)</td><td class="n">51.5 %</td><td class="n">57.4 %</td><td class="n">0.051</td><td class="n">0.2</td><td class="n">+0.38</td><td class="n">+0.42</td></tr>
+<tr><td>[lateralised] baseline hazard + α</td><td class="n">67.7 %</td><td class="n">71.9 %</td><td class="n">0.503</td><td class="n">4.1</td><td class="n">+1.92</td><td class="n">+2.35</td></tr>
+<tr><td>[lateralised] SAGE-switch + α</td><td class="n">65.6 %</td><td class="n">70.9 %</td><td class="n">0.530</td><td class="n">1.9</td><td class="n">+1.21</td><td class="n">+2.22</td></tr>
+<tr><td>Sign of α, no filter</td><td class="n">67.9 %</td><td class="n">–</td><td class="n">0.265</td><td class="n">18.0</td><td class="n">+2.68</td><td class="n">–</td></tr>
+<tr><td>True labels (upper bound)</td><td class="n">100 %</td><td class="n">–</td><td class="n">0.987</td><td class="n">0.1</td><td class="n">+17.03</td><td class="n">–</td></tr>
+</table>
+<p>Mixture SI-SDR is 0.08 dB; there are 5.1 true switches per trial.</p>
+
+<h3>5.4 Why better detection does not give better extraction</h3>
+<p>The filter flips its memory when it believes the listener switched, but without evidence of <i>which</i> talker is attended it has no way to be right about the new talker: its belief stays near 50/50 and it rarely commits. Even starting from the true talker and flipping at every detected switch gives only 59 % (baseline hazard: 54 %), because one missed or false switch inverts every later segment. Switch detection and talker identification are separate problems, and the second one limits the system.</p>
+
+<h3>5.5 Controls: what is the model actually using?</h3>
+<table>
+<tr><th>Test condition</th><th class="n">Switch AUC</th><th class="n">Switch F1</th><th class="n">α AUC</th></tr>
+<tr><td>Normal</td><td class="n">0.821</td><td class="n">0.70</td><td class="n">0.763</td></tr>
+<tr><td>EEG rolled by 30 s (wrong time)</td><td class="n">0.530</td><td class="n">0.45</td><td class="n">0.524</td></tr>
+<tr><td>Hemisphere mirror</td><td class="n">0.818</td><td class="n">0.69</td><td class="n">0.249</td></tr>
+<tr><td>Zero 9 frontal / EOG channels</td><td class="n">0.773</td><td class="n">0.41</td><td class="n">0.630</td></tr>
+<tr><td>Zero 17 central-motor channels</td><td class="n">0.803</td><td class="n">0.67</td><td class="n">0.736</td></tr>
+<tr><td>Zero temporal / occipital</td><td class="n">0.816 / 0.808</td><td class="n">0.64 / 0.69</td><td class="n">0.738 / 0.749</td></tr>
+</table>
+<ul>
+<li><b>Rolled EEG goes to chance</b>, so neither head uses a trial-identity shortcut.</li>
+<li><b>Mirroring leaves switch detection unchanged but flips α</b> (0.25 means inverted), confirming that α is a left/right readout and the switch head is not.</li>
+<li><b>Removing frontal channels hurts both</b> (switch F1 0.70 → 0.41; α 0.76 → 0.63), so some of the signal is probably eye/gaze activity.</li>
+<li>The labels may be button-press times, so some of the switch signal may be motor activity; removing central channels changes little, but this is not ruled out.</li>
+</ul>
+
+<h3>5.6 New listeners (leave-subjects-out, detector level)</h3>
+<table>
+<tr><th></th><th class="n">Unseen subjects</th><th class="n">Seen subjects (same listens)</th></tr>
+<tr><td>Switch AUC</td><td class="n">0.756</td><td class="n">0.815</td></tr>
+<tr><td>Switch event F1</td><td class="n">0.637</td><td class="n">0.727</td></tr>
+<tr><td>α left/right AUC (lateralised)</td><td class="n">0.646</td><td class="n">0.755</td></tr>
+</table>
+<ul>
+<li>Switch detection transfers: every held-out subject is above chance (AUC 0.60–0.88).</li>
+<li>α does not transfer reliably: per subject it ranges from 0.15 to 0.99, and for some listeners it points the wrong way (S10 0.15, S5 0.30). Lateralisation is subject-specific.</li>
+<li>The leave-subjects-out run uses one seed per fold and compares with the ensemble; the ensemble's threshold is tuned on the test listens, which favours it slightly. NODE_V2 is not compared because it was trained on all 18 subjects.</li>
+</ul>
+
+<h2>6. Discussion</h2>
+<ul>
+<li><b>What worked.</b> A supervised, causal, uncertainty-aware switch detector clearly beats switch_tse's hazard and generalises to new stimuli and new listeners.</li>
+<li><b>What did not.</b> Better switch times did not improve extraction, because talker identification from side-free EEG–speech matching is near chance on new stimuli, whether with NODE_V2 or a classic linear decoder. Matchers look good on training stimuli and fail on new ones, which points to memorisation of stimuli and not speech tracking.</li>
+<li><b>The lateralised option.</b> It raises accuracy to about 66 %, but it would be exploiting hemispheric and eye-movement structure (the confound this project is trying to avoid), and it is unreliable across listeners. We report it separately and do not treat it as attention decoding.</li>
+<li><b>Gate and uncertainty.</b> The soft gate and uncertainty weighting gave at most small changes here; with chance-level evidence there is little for them to refine.</li>
+</ul>
+
+<h2>7. Limitations and next steps</h2>
+<div class="warn">
+<ul>
+<li>Extraction is scored with an oracle extractor, not the real generator closed loop.</li>
+<li>The full filter was not run on unseen subjects (only the detector).</li>
+<li>Filter settings are fitted on 8 validation stimuli; the three seeds share one split, and no confidence intervals were computed. The small SI-SDRi gain of the side-free model over the baseline (+0.17 dB) should not be treated as established.</li>
+<li>SAGE's third training stage (end-to-end fine-tuning through the filter) was not implemented.</li>
+</ul>
+</div>
+<p><b>Next steps.</b> (1) A side-free "which talker" matcher that generalises across stimuli, for example one trained with cross-stimulus negatives. (2) The closed loop with the real generator. (3) Confidence intervals over listens and the full filter on held-out subjects. (4) If lateralisation is accepted, evaluate it with eye channels removed and on held-out subjects.</p>
+
+<h2>8. Files</h2>
+<table>
+<tr><th>File</th><th>Role</th></tr>
+<tr><td><code>model.py</code></td><td>Causal detector, MC-dropout, soft gate, SAGE losses</td></tr>
+<tr><td><code>train.py</code></td><td>Detector training (3 seeds)</td></tr>
+<tr><td><code>switching.py</code></td><td>Stay/switch filter with uncertainty term, memory tracking, metrics</td></tr>
+<tr><td><code>matcher.py</code></td><td>Per-subject ridge envelope decoder</td></tr>
+<tr><td><code>evaluate.py</code></td><td>Full evaluation and controls → <code>results/final.json</code></td></tr>
+<tr><td><code>loso.py</code></td><td>Leave-subjects-out test → <code>results/loso.json</code></td></tr>
+<tr><td><code>README.md</code></td><td>Short run instructions</td></tr>
+</table>
+<p class="sub">Run: <code>cd src/sage_switch_tse; PYTHONDONTWRITEBYTECODE=1 ../../.venv/bin/python evaluate.py --tag final</code></p>
+</body>
+</html>

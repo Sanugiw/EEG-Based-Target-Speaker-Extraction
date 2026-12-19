@@ -4,9 +4,11 @@
             the frozen RVQ + decoder turn the output back into audio (decoder delay compensated)
   flow      x0 = z_mix + SIGMA0 * noise (starts AT the mixture), x1 = z_target, x_t = (1 - t) x0 + t x1;
             the network predicts the velocity x1 - x0 (rectified flow / flow matching, Lipman et al. 2023)
-  condition the talker memory c (192-d ECAPA embedding) and the flow time t modulate every block (adaptive
-            LayerNorm, as in DiT); the mixture latent is concatenated to x_t at the input. A learned null token
-            replaces c when the condition is dropped: the target is then the mixture itself
+  condition the talker memory c = the standardised DAC latents of 3 s of the talker (150 x 1024; the same codec, so
+            one encoder-decoder pair), read by an attentive-statistics pooling (MemPool), and the flow time t modulate
+            every block (adaptive LayerNorm, as in DiT); the mixture latent is concatenated to x_t at the input. A
+            learned null vector replaces the pooled memory when the condition is dropped: the target is then the
+            mixture itself
   guidance  v = v_null + w (v_c - v_null) at each sampling step (classifier-free guidance, Ho & Salimans 2022);
             w may vary per latent frame: w = 1 extracts the memory talker, w = 0 returns the mixture
   network   transformer over the 4 s window (200 frames), bidirectional inside the window; the window ends at the
@@ -138,27 +140,48 @@ class Block(nn.Module):
         return x + g2 * self.mlp(self.n2(x) * (1 + s2) + b2)
 
 
+class MemPool(nn.Module):
+    """Standardised DAC latents (B, Tm, 1024) -> condition vector (B, d): attentive statistics pooling (per-frame MLP,
+    attention weights over time, weighted mean and standard deviation, MLP)."""
+
+    def __init__(self, d):
+        super().__init__()
+        self.frame = nn.Sequential(nn.Linear(C.LATENT_DIM, d), nn.GELU(), nn.Linear(d, d))
+        self.att = nn.Sequential(nn.Linear(d, d // 4), nn.Tanh(), nn.Linear(d // 4, 1))
+        self.out = nn.Sequential(nn.LayerNorm(2 * d), nn.Linear(2 * d, d), nn.SiLU(), nn.Linear(d, d))
+
+    def forward(self, z):
+        h = self.frame(z)
+        a = torch.softmax(self.att(h).float(), 1)
+        hf = h.float()
+        mu = (a * hf).sum(1)
+        sd = (a * (hf - mu[:, None]) ** 2).sum(1).clamp_min(1e-5).sqrt()
+        return self.out(torch.cat([mu, sd], -1).to(h.dtype))
+
+
 class Generator(nn.Module):
     def __init__(self):
         super().__init__()
         d = C.HIDDEN
         self.inp = nn.Linear(2 * C.LATENT_DIM, d)
         self.t_mlp = nn.Sequential(nn.Linear(256, d), nn.SiLU(), nn.Linear(d, d))
-        self.c_mlp = nn.Sequential(nn.Linear(C.EMB_DIM, d), nn.SiLU(), nn.Linear(d, d))
-        self.null_c = nn.Parameter(torch.zeros(C.EMB_DIM))
         self.blocks = nn.ModuleList(Block(d, C.HEADS) for _ in range(C.BLOCKS))
         self.n_out = nn.LayerNorm(d, elementwise_affine=False)
         self.mod_out = nn.Linear(d, 2 * d)
         self.out = nn.Linear(d, C.LATENT_DIM)
+        self.pool = MemPool(d)
+        self.null_p = nn.Parameter(torch.zeros(d))
         for lin in (self.mod_out, self.out):
             nn.init.zeros_(lin.weight)
             nn.init.zeros_(lin.bias)
 
-    def forward(self, xt, z_mix, t, c, has_c):
-        """xt, z_mix (B, T, D) standardised latents; t (B,); c (B, 192); has_c (B,) bool -> velocity (B, T, D)."""
+    def forward(self, xt, z_mix, t, mem, has_c):
+        """xt, z_mix (B, T, D) standardised latents; t (B,); mem (B, Tm, D) standardised memory latents;
+        has_c (B,) bool -> velocity (B, T, D)."""
         T = xt.shape[1]
-        c = torch.where(has_c[:, None], c, self.null_c.expand_as(c))
-        cond = self.t_mlp(sinusoid(t * 1000, 256)) + self.c_mlp(c)
+        p = self.pool(mem)
+        p = torch.where(has_c[:, None], p, self.null_p.to(p.dtype).expand_as(p))
+        cond = self.t_mlp(sinusoid(t * 1000, 256)) + p
         pos = sinusoid(torch.arange(T, device=xt.device), C.HIDDEN)[None]
         x = self.inp(torch.cat([xt, z_mix], -1)) + pos
         for blk in self.blocks:
@@ -217,14 +240,10 @@ def sample(gen, z_mix, c, w=1.0, steps=None, generator=None):
     return x
 
 
-def build_generator():
-    return Generator()
-
-
 def load_generator(path=None, device="cpu"):
-    path = path or C.CKPT_DIR / "best.pt"
+    path = path or C.CKPT_DIR / C.RF_GEN
     ck = torch.load(path, map_location="cpu", weights_only=False)
-    gen = build_generator()
+    gen = Generator()
     gen.load_state_dict(ck["model"])
     print(f"[ckpt] {path.name}: epoch {ck.get('epoch', '?')}, val SI-SDR {ck.get('best', float('nan')):+.2f} dB")
     return gen.to(device).eval()

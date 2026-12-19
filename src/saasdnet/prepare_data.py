@@ -80,6 +80,10 @@ def prepare_speech(args, stim, codes, n_samples):
         mu, sd = allf.mean(0), allf.std(0) + 1e-6
         for c in feats:
             feats[c] = ((feats[c] - mu[None, :, None]) / sd[None, :, None]).astype(np.float32)
+        # Keep the training normalization so downstream extractors can present their generated candidate streams
+        # to the frozen SGAD speech projection in exactly the same feature space.
+        np.savez(os.path.join(args.cache_dir, "audio_feats_stats.npz"), mean=mu.astype(np.float32),
+                 std=sd.astype(np.float32))
     else:
         import torch
         device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")

@@ -1,0 +1,516 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2cm]{geometry}
+\usepackage{amsmath}
+\usepackage{array,booktabs,tabularx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage[colorlinks=true,linkcolor=Navy,urlcolor=Navy]{hyperref}
+
+\definecolor{Navy}{HTML}{143956}
+\definecolor{Wave}{HTML}{E6F0F8}
+\definecolor{Band}{HTML}{FAEEDB}
+\definecolor{Readout}{HTML}{F0EAF6}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\newcommand{\run}[2]{\href{../results/direction_aad/#2}{#1}}
+\newcommand{\pct}[1]{#1\,\%}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\setlength{\emergencystretch}{1.5em}
+\renewcommand{\arraystretch}{1.18}
+
+\title{\textcolor{Navy}{How the AASD direction decoder evolved}\\[4pt]
+\large Architecture, experiment rationale, and matched results}
+\author{}
+\date{15 December 2026}
+
+\begin{document}
+\maketitle
+\vspace{-1.5em}
+
+\textbf{Current result.} The NODE\_V2 ear decoder with a trailing half-second score average
+reached \textbf{\pct{75.17}} when every one-second output was scored and
+\textbf{\pct{74.93}} when every other output was scored. These are mean participant
+accuracies from five folds with unseen speech mixtures. The half-second average added
+\textbf{4.13 percentage points} over the two-second average on the same checkpoints.
+Removing the participant adapter and retraining lowered the two-second score to
+\textbf{\pct{72.44}}. The measured gain was concentrated near keypresses. The results
+come from offline replay of released EEG.
+\run{Unseen-mixture results}{node_v2_unseen_mixtures_5fold_seed42/summary.json}
+\(\cdot\)
+\run{Adapter ablation}{node_v2_no_adapter_5fold_seed42/summary.json}
+
+\tableofcontents
+
+\section{Task and evaluation}
+The task is to infer whether a listener is attending left or right from 62-channel EEG sampled
+at 128\,Hz. A trial contains spontaneous attention switches. A keypress annotates the
+reported direction. The continuous decoder emits its first decision at \(t=2\) seconds and
+then every second. The evaluation uses the direction label at the final EEG sample available
+to that update. Updates before the first valid label are excluded from accuracy.
+
+\textbf{EEG history, score averaging, and scoring cadence} measure different things.
+EEG history is the past signal carried by the recurrent state. Score averaging is the span
+of recent ear scores combined into a decision. Scoring cadence is the set of timestamps
+counted by the evaluation. The latest model can carry past EEG while averaging only the
+latest half-second of scores. At two-second scoring, the evaluator counts \(t=2,4,6,\ldots\)
+from an already emitted one-second stream.
+
+\smallskip
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.23\linewidth}LL@{}}
+\toprule
+Evaluation & What was held out & What was scored \\
+\midrule
+Independent windows
+& Entire mixtures in the five-fold benchmark
+& Complete two-second windows within stable labeled segments, with each window classified independently. \\
+Continuous trial splits
+& Five reconstructed 80/10/10 recording splits. Each fold used 48 training, six validation, and six test trials per listener.
+& 31,017 labeled one-second outputs and 15,736 two-second scoring timestamps across 540 test recordings. \\
+Continuous mixture splits
+& Every recording of each test mixture. Each fold used 40 training, eight validation, and 12 test mixtures.
+& 62,101 labeled one-second outputs and 31,506 two-second scoring timestamps across 1,080 test recordings. \\
+\bottomrule
+\end{tabularx}
+
+Most newer scores are \textbf{mean participant accuracy}. Accuracy is computed within each
+listener, and the 18 listener scores receive equal weight. Historical NODE\_V2 results
+often report \textbf{balanced accuracy}, which gives left and right recall equal weight.
+The tables below identify the metric when it changes. Paired confidence intervals in the
+current benchmark resample listeners and mixtures.
+
+The AASD paper reports \pct{71.23} for the Transformer with two-second decision
+windows and describes an 80/10/10 trial split with five-fold evaluation
+\cite{aasd}. Our trial folds were reconstructed from that description. A direct comparison
+would use the same folds, labels, and input duration for both models.
+
+\section{Starting point in NODE\_V2}
+The original NODE\_V2 supported EEG-guided target speaker extraction. Its fast temporal
+branch produced a 64-dimensional feature stream \(e(t)\) at 64\,Hz. A speech matcher used
+that stream to compare candidate talkers. A slower branch estimated switching evidence for
+a tracker.
+
+The side-aware variant \texttt{convside\_fs} added an explicit \textbf{ear head}.
+It combined the fast state with differences in band power between matching left and right
+electrodes. This provided a direct answer to the direction task. The historical full gate
+reached \pct{66.9} balanced accuracy. The historical EEG-only ear head reached \pct{72.5}
+balanced accuracy across three seeds using its recurrent history and a two-second score
+average. These results used the original protocol. In a separate validation check, carrying
+history gave \pct{71.95} accuracy and resetting for each two-second window gave \pct{61.93}.
+That gap motivated testing history explicitly.
+\href{../results/NODE_V2/comparison.md}{Historical NODE\_V2 comparisons}
+\(\cdot\) \href{../src/NODE_V2/README.md}{Original architecture}
+
+A clean-track extraction diagnostic reached \pct{70.8} with the track-side assignment
+provided and \pct{51.8} when it was inferred from mono audio.
+\href{../results/switch_tse/v2/sidemap_oracle.md}{Track assignment diagnostic}
+
+\section{Building an EEG-only benchmark}
+
+\subsection{Pooling, recurrence, and frequency features}
+The first standalone model combined a multi-resolution waveform CNN with signed left/right
+band powers. We tested mean and standard deviation pooling against a GRU reset on every
+two-second window. This isolated whether recurrence within a single short crop added
+direction information. The initial split gave \pct{64.50} balanced accuracy for pooling and
+\pct{64.77} for the GRU, a difference of only 0.27 points.
+
+A follow-up tested training-only participant channel scaling and two spectral time scales.
+The two-scale encoder computes band-power differences across the whole two-second crop
+and across each one-second half. This lets the model retain spectral information about
+when evidence appeared inside the crop. The test pilot favored two-scale features
+(\pct{65.14} versus \pct{64.07} for plain pooling), while validation favored plain pooling.
+We used a larger matched comparison before selecting a method.
+\run{Pooling pilot}{paired_seed42/summary.json}
+\(\cdot\) \run{Spectral-scale pilot}{factorial_2s_seed42/summary.json}
+
+\subsection{Grouping stimuli and testing personalization}
+The five-fold mixture split put all recordings of the same speech mixture in a single
+partition. It was introduced to distinguish direction learning from gains that might depend
+on repeated stimuli. Models scored the same independent two-second windows.
+
+\begin{tabularx}{\linewidth}{@{}Lr@{}}
+\toprule
+Model on the grouped independent-window benchmark & Mean participant accuracy \\
+\midrule
+Plain waveform and band-power pooling & \pct{64.00} \\
+Two-scale pooling & \textbf{\pct{65.64}} \\
+Paper-style Transformer implementation & \pct{62.78} \\
+Filter-bank covariance classifier & \pct{59.20} \\
+\bottomrule
+\end{tabularx}
+
+The two-scale model gained 1.64 points over plain pooling, with a paired 95\%
+interval of \(+0.49\) to \(+2.78\) points. It became the shared backbone.
+We then tested participant-specific output corrections with the backbone frozen to see whether
+each listener needed a separate threshold or readout. The shared head reached \pct{65.64}, a separate bias
+\pct{65.62}, and a regularized linear correction \pct{65.54}. The output personalization
+experiment kept the backbone fixed. The later NODE\_V2 adapter experiment changes
+the input channel mixing and retrains the full ear path.
+\run{Grouped benchmark}{grouped_5fold_seed42/summary.json}
+\(\cdot\) \run{Output personalization}{personalized_grouped_5fold_seed42/summary.json}
+
+\subsection{Sampling and auxiliary targets}
+Random crops changed the location of the two-second examples between epochs. The aim was
+to avoid learning a fixed crop grid. Balanced sampling gave participants and directions
+similar representation. The amount of training data per epoch stayed fixed.
+
+\begin{tabularx}{\linewidth}{@{}Lr@{}}
+\toprule
+Training recipe on the grouped independent-window benchmark & Mean participant accuracy \\
+\midrule
+Fixed crops & \pct{65.64} \\
+Random crops & \pct{66.03} \\
+Balanced sampling & \pct{65.32} \\
+Random crops and balanced sampling & \pct{66.20} \\
+Forecasting using the combined sampling recipe & \pct{66.05} \\
+Distillation using the combined sampling recipe & \textbf{\pct{66.33}} \\
+Forecasting and distillation together & \pct{65.97} \\
+\bottomrule
+\end{tabularx}
+
+The combined sampling gain was 0.56 points, with a paired interval spanning zero. It became
+the recipe for later experiments. A history teacher added a GRU over the current embedding
+and up to three earlier completed two-second blocks. We distilled its soft scores into a
+student limited to a single two-second input, to test whether better training targets could
+recover some of the benefit of context. Forecasting trained the student to predict the
+second half's signed band powers from the first half. Distillation improved the student
+by 0.14 points over the combined sampling recipe. Its interval also spanned zero.
+\run{Sampling experiments}{sampling_grouped_5fold_seed42/summary.json}
+\(\cdot\) \run{Distillation and forecasting}{teacher_forecast_5fold_seed42/summary.json}
+
+\section{Training for changing attention}
+The history teacher reached \pct{71.87} on stable labeled windows. When replayed over
+complete trials, it scored \pct{65.58} at two-second scoring. Under continuous scoring it
+reached \pct{71.74} at stable updates and \pct{37.71} at updates whose input spanned a
+switch. The stable-window result had hidden the difficulty of updating attention at the
+right time. \run{Continuous history replay}{teacher_forecast_5fold_seed42/cadence_replay.json}
+
+\subsection{Endpoint labels and a recent-waveform path}
+The endpoint decoder uses the direction at the latest available sample as the label, even
+when earlier samples in the input had a different direction. For example, a change to
+right at \(t=5.5\) seconds gives a right target at the \(t=6\) update.
+The architecture uses a frozen two-scale encoder, a history GRU, and a projection from
+the latest second of waveform features. The direction head adds a correction to the
+score from the current two-second embedding. An auxiliary head also learns whether
+a switch occurred in the preceding second.
+
+\begin{tabularx}{\linewidth}{@{}Lrrrr@{}}
+\toprule
+Decoder on held-out mixtures & 1\,s & 2\,s & After switch\textsuperscript{a}
+    & False flips\textsuperscript{b} \\
+\midrule
+Original history readout & \pct{64.93} & \pct{65.58} & \pct{37.42} & 9.58 \\
+Endpoint labels and latest-second features & \pct{68.29} & \pct{68.72} & \pct{62.80} & 10.41 \\
+Endpoint with auxiliary switch loss & \pct{68.21} & \pct{68.70} & \pct{63.63} & 10.64 \\
+Endpoint with confidence rule & \pct{68.68} & \pct{69.09} & \pct{59.31} & 6.29 \\
+Endpoint with confidence rule and switch cue & \textbf{\pct{69.17}} &
+    \textbf{\pct{69.30}} & \pct{60.35} & 5.31 \\
+\bottomrule
+\end{tabularx}
+
+{\small\textsuperscript{a} Accuracy in the first two seconds after a marked switch,
+using one-second outputs. \quad
+\textsuperscript{b} False switches per trial at one-second scoring.}
+
+The endpoint experiment improved one-second accuracy by 3.35 points over the history
+readout. Both the labels and the recent-waveform path changed in that comparison.
+The auxiliary switch loss gave a small gain after switches with similar overall accuracy.
+The confidence rule then accepted strong changes immediately and required a second
+consistent update for weaker changes. An auxiliary switch cue could confirm a weaker
+change earlier. The resulting accuracy rose by 0.88 points over raw endpoint decisions,
+and false switches fell from 10.41 to 5.31 per trial. Real-switch recall fell from
+\pct{71.5} to \pct{56.2}, exposing the cost of a more conservative decision rule.
+\run{Endpoint experiment}{endpoint_switch_5fold_seed42/summary.json}
+\(\cdot\) \run{Confidence rule}{confidence_switch_5fold_seed42/summary.json}
+
+\subsection{Learning how much to trust the latest second}
+A small gate learned to mix the endpoint score with a new direction score from the
+latest second of waveform features. The test also included a fixed blend and a
+version that added recent band powers. The best result was \pct{69.35} at two-second
+scoring, 0.05 points above the confidence rule. The paired interval was
+\(-0.07\) to \(+0.17\) points. The learned gate gave the extra score roughly
+\pct{0.67} weight. These experiments provided little evidence that a new gate over
+the same frozen feature family would materially improve accuracy.
+\run{Waveform gate}{recent_gate_5fold_seed42/summary.json}
+\(\cdot\) \run{Gate with band powers}{recent_gate_bandpower_5fold_seed42/summary.json}
+
+\section{Reconstructed trial splits and alternate temporal models}
+We rebuilt five trial-level folds to get closer to the trial partition described in the
+dataset paper. The endpoint decoder with the confidence rule reached \pct{68.60}
+at one-second scoring and \pct{68.99} at two-second scoring. An ablation that reset
+the same trained endpoint weights for each independent two-second window scored
+\pct{63.21}. The recurrent history was therefore valuable under this protocol too.
+The repo's earlier Transformer baseline scored \pct{62.75} on independent two-second
+windows from a single 80/10/10 trial split.
+\href{../results/transfomer_model/test_results.json}{Original Transformer result}
+
+A causal temporal convolutional network (TCN) retained feature order at 250\,ms
+resolution. A second variant imposed shared spatial filtering across corresponding
+left and right waveform channels. The idea was to preserve changes that a pooled
+window embedding could lose. The TCN variants scored \pct{60.46} and \pct{63.53}
+at two-second scoring. The side-aware NODE\_V2 ear path, retrained without speech
+inputs on the same folds, reached \pct{70.47} with its original two-second score
+average. The next experiments returned to NODE\_V2's continuous score stream.
+\run{Trial-split endpoint comparison}{trial_split_5fold_seed42/summary.json}
+\(\cdot\) \run{Causal TCN comparison}{causal_tcn_trial_split_5fold_seed42/summary.json}
+\(\cdot\) \run{Matched ear-head run}{node_v2_ear_trial_split_5fold_seed42/summary.json}
+
+\section{The current NODE\_V2 ear decoder}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+    >={Stealth[length=2.1mm]},
+    block/.style={draw=Navy!70, rounded corners=2pt, align=center,
+        inner sep=3pt, minimum height=10mm, font=\small},
+    arr/.style={->, draw=Navy!85, semithick}
+]
+\node[block,fill=Wave,text width=27mm] (in) at (0,0)
+    {EEG input\\62 ch at 128 Hz};
+\node[block,fill=Wave,text width=27mm] (scale) at (3.2,0)
+    {Channel scaling\\Fit on train folds};
+\node[block,fill=Wave,text width=42mm] (wave) at (7.2,1.35)
+    {Participant adapter\\Causal CNN and fast GRU\\64 features per frame};
+\node[block,fill=Band,text width=42mm] (band) at (7.2,-1.35)
+    {Causal band powers\\Left minus right and GRU\\32 features per frame};
+\node[block,fill=Readout,text width=33mm] (ear) at (11.6,0)
+    {Ear head\\One score at 64 Hz};
+\node[block,fill=Readout,text width=33mm,below=4mm of ear] (output)
+    {Latest 32 scores\\Average, then left/right};
+\draw[arr] (in) -- (scale);
+\draw[arr] (scale.east) -- ++(0.28,0) |- (wave.west);
+\draw[arr] (scale.east) -- ++(0.28,0) |- (band.west);
+\draw[arr] (wave.east) -| (ear.north);
+\draw[arr] (band.east) -- ++(0.36,0) |- (ear.west);
+\draw[arr] (ear) -- (output);
+\end{tikzpicture}
+\caption{EEG-only ear decoder. The two branches meet at the ear score. The output is
+first emitted after two seconds and updated every second.}
+\label{fig:node}
+\end{figure}
+
+\begin{enumerate}
+  \item \textbf{Scale the EEG.} Divide each channel by the scale fitted on training records
+  from that fold, then clip to the input range used in training.
+  \item \textbf{Read the waveforms.} A learned \(62\times62\) matrix adapts the waveform
+  channels for each listener. Causal convolutions mix and filter channels at several temporal
+  scales and produce frames at 64\,Hz. The fast GRU keeps a 64-dimensional state.
+  \item \textbf{Compare band powers.} Causal filters track delta, theta, alpha, and beta
+  power. The branch takes signed power differences for 27 mirrored electrode pairs from
+  the scaled EEG. A projection and a second GRU produce 32 features per frame.
+  \item \textbf{Make an ear score.} The ear head concatenates the two states and converts
+  the 96 features into one signed score \(z_k\), with right corresponding to a score of
+  zero or above.
+  \item \textbf{Average and emit.} At each decision, average the last 32 scores and choose
+  the direction by sign. Each score already reflects the GRU history.
+\end{enumerate}
+
+For the last available frame \(k\), the half-second readout is
+\[
+    \overline{z}_k=\frac{1}{32}\sum_{j=0}^{31}z_{k-j}.
+\]
+NODE\_V2 was retrained from scratch on each fold using framewise direction supervision.
+Validation selected the checkpoint with the two-second average. We replayed those
+checkpoints with different trailing averages, so the pooling comparison keeps the
+encoder weights fixed.
+\href{../src/direction_aad/node_v2_trial.py}{Ear-only implementation}
+\(\cdot\) \href{../src/NODE_V2/model.py}{Waveform and band-power components}
+
+\begin{tabularx}{\linewidth}{@{}Lrr@{}}
+\toprule
+Model & Trainable parameters stored & Parameters used for one listener \\
+\midrule
+NODE\_V2 with participant adapters & 124,580 & 59,232 \\
+NODE\_V2 shared network & 55,388 & 55,388 \\
+Repo EEG Transformer, four layers and eight heads & 538,242 & 538,242 \\
+\bottomrule
+\end{tabularx}
+
+Each participant adapter adds 3,844 parameters. The stored model contains 18 adapters
+and each prediction uses one. The half-second average has no trainable parameters.
+\href{../src/transfomer_model/transformer_model.py}{Transformer baseline implementation}
+
+\section{Why shorter averaging helped}
+The two-second average can retain scores from the old direction after a switch.
+Consider a change at \(t=5.7\) seconds and a decision at \(t=6\). A two-second mean
+includes 1.7 seconds before that change. A one-second mean includes 0.7 seconds before
+it. A half-second mean includes 0.2 seconds before it. This is an illustration of the
+readout's response time. The GRU scores themselves can change gradually.
+
+The old endpoint was often better just after switches, so we also tested whether its
+evidence could complement NODE\_V2. A fixed blend combined the two scores. A
+switch-aware blend relied more on the endpoint when its switch cue and direction
+supported a change. An adaptive average used the switch cue to choose a shorter NODE\_V2
+window. The blend and cue settings were selected using validation trials.
+
+\begin{tabularx}{\linewidth}{@{}Lrrr@{}}
+\toprule
+Method on the same trial folds & 1\,s scoring & 2\,s scoring & After switch\textsuperscript{a} \\
+\midrule
+Endpoint confidence rule with switch cue & \pct{68.60} & \pct{68.99} & \pct{63.36} \\
+NODE\_V2 trailing 2\,s average & \pct{70.50} & \pct{70.47} & \pct{44.77} \\
+Fixed blend & \pct{71.30} & \pct{71.15} & \pct{46.50} \\
+Switch-aware blend & \pct{72.08} & \pct{71.92} & \pct{52.75} \\
+NODE\_V2 trailing 1\,s average & \pct{73.38} & \pct{73.39} & \pct{61.29} \\
+Adaptive NODE\_V2 average & \pct{73.80} & \pct{73.81} & \pct{65.39} \\
+NODE\_V2 trailing 0.5\,s average & \textbf{\pct{74.74}} & \textbf{\pct{74.82}} &
+    \textbf{\pct{69.96}} \\
+\bottomrule
+\end{tabularx}
+
+{\small\textsuperscript{a} Accuracy in the first two seconds after a marked switch,
+at two-second scoring.}
+
+The half-second average gained 4.35 points over the NODE\_V2 two-second average.
+Its paired 95\% interval was \(+2.91\) to \(+5.91\) points. It was 5.83 points above
+the earlier endpoint baseline on these trial folds. The adaptive average produced
+4.03 false switches per trial at one-second scoring, compared with 4.39 for the fixed
+half-second average. The fixed half-second rule was selected as the accuracy reference.
+\run{Matched replay}{node_endpoint_blend_5fold_seed42/summary.json}
+
+Scoring more often changes the timestamps counted. On held-out mixtures, the half-second
+decoder scored \pct{74.93} on updates at \(2,4,6,\ldots\) seconds and \pct{75.41} on
+updates at \(3,5,7,\ldots\) seconds. Counting both gives \pct{75.17}. On the reconstructed
+trial folds, accuracy when counting every one-second output was slightly below
+accuracy when counting alternate outputs from the same half-second decoder
+(\pct{74.74} versus \pct{74.82}). This difference depends on the timestamps selected.
+
+\section{Generalization and the participant adapter}
+
+\subsection{Unseen speech mixtures}
+Every test recording in the reconstructed trial benchmark shared its mixture with
+training. In 107 of 540 test recordings, the same listener had also heard that
+mixture in a training recording. To test unseen audio, we retrained NODE\_V2 on five
+mixture-disjoint folds and used the fixed half-second readout.
+
+\begin{tabularx}{\linewidth}{@{}Lrr@{}}
+\toprule
+Held-out mixture results & 2\,s score average & 0.5\,s score average \\
+\midrule
+All one-second outputs & \pct{71.19} & \textbf{\pct{75.17}} \\
+Every other output & \pct{70.80} & \textbf{\pct{74.93}} \\
+Near keypresses, at two-second scoring & \pct{68.38} & \textbf{\pct{76.12}} \\
+Away from keypresses, at two-second scoring & \textbf{\pct{74.17}} & \pct{72.64} \\
+First 2\,s after a marked switch, at two-second scoring & \pct{45.39} & \textbf{\pct{69.50}} \\
+\bottomrule
+\end{tabularx}
+
+The paired gain at two-second scoring was 4.13 points, with a 95\% interval of
+\(+2.71\) to \(+5.77\) points. Compared with the endpoint's \pct{69.30} on these folds,
+the half-second model gained 5.63 points. The data support generalization to unseen
+speech clips for the same 18 listeners. New-listener and unseen-speaker evaluation
+remain open. The improvement was concentrated near keypresses.
+\run{Unseen-mixture results}{node_v2_unseen_mixtures_5fold_seed42/summary.json}
+
+\begin{table}[htbp]
+\centering
+\begin{tabularx}{\linewidth}{@{}Lrr@{}}
+\toprule
+Continuous decoder on unseen mixtures & Two-second scoring & Change from prior row \\
+\midrule
+Original history readout & \pct{65.58} & --- \\
+Endpoint labels and latest-second features & \pct{68.72} & \(+3.14\) pp \\
+Confidence rule with switch cue & \pct{69.30} & \(+0.58\) pp \\
+Retrained NODE\_V2 with 2\,s score average & \pct{70.80} & \(+1.50\) pp \\
+Same NODE\_V2 with 0.5\,s score average & \textbf{\pct{74.93}} & \(+4.13\) pp \\
+\bottomrule
+\end{tabularx}
+\caption{Progress on the same 31,506 held-out mixture decisions. Changes between
+architecture rows can include training changes. The final pair isolates score averaging
+because both rows use the same checkpoints.}
+\label{tab:progress}
+\end{table}
+
+\subsection{Retraining without the participant adapter}
+The adapter adds a separate channel-mixing matrix per listener. To measure its effect,
+we fed the scaled channels directly into the waveform CNN and retrained on the same
+mixture folds. The shared initialization, training-only scales, training schedule,
+validation rule, and test timestamps were held fixed.
+
+\begin{tabularx}{\linewidth}{@{}Lrrr@{}}
+\toprule
+NODE\_V2 variant & Parameters & 1\,s scoring & 2\,s scoring \\
+\midrule
+Adapter and 0.5\,s average & 124,580 & \pct{75.17} & \pct{74.93} \\
+Shared model and 0.5\,s average & 55,388 & \pct{72.46} & \pct{72.44} \\
+Adapter and 2\,s average & 124,580 & \pct{71.19} & \pct{70.80} \\
+Shared model and 2\,s average & 55,388 & \pct{68.99} & \pct{68.85} \\
+\bottomrule
+\end{tabularx}
+
+With the half-second average, removing the adapter reduced accuracy by 2.49 points.
+The paired 95\% interval for the change was \(-5.92\) to \(-0.07\) points.
+The loss was 2.92 points near keypresses and 0.89 points away from them, with the
+away-from-keypress interval spanning zero. At one-second updates, recall of marked
+switches fell from \pct{75.68} to \pct{70.27}, and false switches rose from 4.61 to
+4.99 per trial. The adapter remains in the reference model. The shared version stores
+about 55.5\% fewer parameters.
+\run{Adapter ablation}{node_v2_no_adapter_5fold_seed42/summary.json}
+\(\cdot\) \run{Ablation settings}{node_v2_no_adapter_5fold_seed42/manifest.json}
+
+\section{What the checks establish}
+\begin{itemize}
+  \item \textbf{Split isolation.} The mixture audit verified distinct released EEG
+  recordings, zero overlap in named source clips between training and test, and
+  exact reproduction of the stored channel scales using only training trials.
+  \run{Leakage audit}{node_v2_unseen_mixtures_5fold_seed42/leakage_audit.json}
+  \item \textbf{Causality of the decoder.} On a real held-out mixture, seven earlier
+  decisions stayed unchanged after later input was removed or zeroed. The authors'
+  public preprocessing script uses the default zero-phase EEGLAB filter
+  \cite{processing,eeglab}. Future raw samples can therefore influence earlier
+  released samples. The local files lack filter history and the raw recordings
+  needed to verify a live-causal replay.
+  \item \textbf{Keypress and gaze effects.} The shortened average performed worse away
+  from keypresses, where no press occurs in the latest two seconds or the two
+  seconds on either side. In a sensitivity check, zeroing FP1, FPZ, FP2, AF3, and
+  AF4 gave \pct{74.16} versus \pct{74.93} overall. These electrodes are near the
+  eyes. The test changes the input to an already trained model and leaves other
+  electrodes available. The contribution of ocular and motor signals remains
+  unresolved.
+\end{itemize}
+
+The matched results support two design choices. Keep continuous EEG history in the
+ear decoder and use a short score average for decisions around switches. Use the adapter
+when optimizing accuracy for the known listeners in this dataset. The result to quote is
+\textbf{\pct{74.93} on unseen mixtures at two-second scoring, with one-second outputs
+in offline EEG replay}. A live test with causal preprocessing and a passive keypress
+control would address the two remaining timing and artifact questions.
+
+\clearpage
+\section{Reproducing the final comparison}
+Run from the project root. The first command trains the reference using the five
+mixture folds. The second retrains without the participant adapter. New output folders
+keep the saved experiments available.
+
+{\small
+\begin{verbatim}
+PYTHONPATH=src .venv/bin/python -u -m src.direction_aad.node_v2_unseen_mixtures \
+  --grouped results/direction_aad/grouped_5fold_seed42 \
+  --baseline results/direction_aad/confidence_switch_5fold_seed42 \
+  --out results/direction_aad/node_v2_unseen_mixtures_replay
+
+PYTHONPATH=src .venv/bin/python -u -m src.direction_aad.node_v2_unseen_mixtures \
+  --grouped results/direction_aad/grouped_5fold_seed42 \
+  --baseline results/direction_aad/confidence_switch_5fold_seed42 \
+  --ablate-adapter-against results/direction_aad/node_v2_unseen_mixtures_replay \
+  --out results/direction_aad/node_v2_no_adapter_replay
+\end{verbatim}
+}
+
+\small
+\begin{thebibliography}{9}
+\bibitem{aasd}
+X. Wang et al. \emph{An Open Non-Invasive EEG Dataset for Spontaneous Auditory
+Attention Switch Decoding}. Scientific Data, 13, 883, 2026.
+\href{https://doi.org/10.1038/s41597-026-07244-w}{Published paper}
+\(\cdot\) \href{AASD-Dataset.pdf}{Local PDF}.
+
+\bibitem{processing}
+AASD authors. \emph{AASD EEG preprocessing script}.
+\href{https://github.com/XXuefeii/AASD-Processing/blob/main/src/AASD_processing.m}{Source code}.
+
+\bibitem{eeglab}
+EEGLAB. \emph{FIR filter FAQ}.
+\href{https://eeglab.org/others/Firfilt_FAQ.html}{Filtering and delay documentation}.
+\end{thebibliography}
+\end{document}

@@ -98,8 +98,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", choices=["node", "sgad"], default="node")
     ap.add_argument("--run", default=None, help="SGAD run prefix (sgad)")
+    ap.add_argument("--device", default="cuda", help="device for NODE_V2 evidence export")
     a = ap.parse_args()
     if a.source == "node":
-        export()
+        export(device=a.device)
     else:
         export_sgad(a.run or C.SGAD_RUN)
