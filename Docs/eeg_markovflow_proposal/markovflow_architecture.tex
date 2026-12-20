@@ -1,0 +1,93 @@
+\documentclass[border=10pt]{standalone}
+\usepackage{amsmath,amssymb,xcolor,tikz}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds}
+\definecolor{cSame}{HTML}{E3E3E3}
+\definecolor{cNew}{HTML}{B7E4B0}
+\definecolor{cEdge}{HTML}{4A4A4A}
+\definecolor{cPanel}{HTML}{F7F7F7}
+\definecolor{cTrain}{HTML}{FFF4DC}
+\definecolor{cSrc}{HTML}{2F5D8A}
+\begin{document}
+\begin{tikzpicture}[>={Stealth[length=2.4mm]}, font=\small, line width=0.6pt,
+  box/.style={draw=cEdge, rounded corners=3pt, align=center, minimum height=12mm, minimum width=26mm, inner sep=3pt},
+  same/.style={box, fill=cSame},
+  new/.style={box, fill=cNew, draw=black, line width=0.9pt},
+  io/.style={align=center},
+  arr/.style={->, cEdge, line width=0.8pt},
+  lab/.style={font=\scriptsize, fill=white, inner sep=1.5pt},
+  src/.style={font=\scriptsize\itshape, text=cSrc, align=center},
+  panel/.style={draw=cEdge!70, rounded corners=6pt, fill=cPanel, dashed, line width=0.7pt},
+  ptitle/.style={font=\bfseries\small, anchor=north west}]
+
+% ---------------- title + legend
+\node[font=\bfseries\Large, anchor=west] at (0, 14.2) {EEG-MarkovFlow: new middle block only (proposal)};
+\node[anchor=west, text=cEdge] at (0, 13.55) {DAC encoder / RVQ / decoder, NODE\_V2 and the conditioner exactly as in \texttt{rep} $\cdot$ one network call per chunk $\cdot$ blue italics = source paper};
+\node[same, minimum width=9mm, minimum height=5mm] at (22.6, 14.2) {}; \node[anchor=west] at (23.2, 14.2) {unchanged};
+\node[new, minimum width=9mm, minimum height=5mm] at (22.6, 13.55) {}; \node[anchor=west] at (23.2, 13.55) {new middle block};
+
+% ---------------- unchanged front ends
+\def\ya{11.0}
+\node[io] (mix) at (0.9, \ya) {\textbf{mixture}\\$y = s_L + s_R$};
+\node[same] (enc) at (4.0, \ya) {DAC encoder\\{\scriptsize\textbf{frozen}}};
+\node[same] (chart) at (7.5, \ya) {chart norm\\$m = (z_m-\mu)/\sigma$};
+\def\yb{5.4}
+\node[io] (eeg) at (0.9, \yb) {\textbf{EEG}\\62 ch};
+\node[same] (node) at (4.0, \yb) {NODE\_V2\\{\scriptsize\textbf{frozen, untouched}}};
+\node[same] (cnd) at (7.5, \yb) {resampler + MLP\\{\scriptsize\textbf{frozen}}\\{\scriptsize $c_n$, hazard $p_n$}};
+\draw[arr] (mix) -- (enc); \draw[arr] (enc) -- (chart);
+\draw[arr] (eeg) -- (node); \draw[arr] (node) -- (cnd);
+
+% ---------------- the middle block
+\begin{scope}[on background layer]
+\node[panel, minimum width=166mm, minimum height=130mm, anchor=north west] (M) at (9.9, 13.0) {};
+\end{scope}
+\node[ptitle] at ($(M.north west)+(0.25,-0.15)$) {middle block (the only part that changes)};
+
+% (A) attention-state filter
+\node[new, minimum width=34mm] (ear) at (12.9, 7.0) {ear evidence\\{\scriptsize linear head on $c_n$}\\{\scriptsize $\ell_n = \log\frac{P(c_n|L)}{P(c_n|R)}$}};
+\node[new, minimum width=40mm, minimum height=23mm] (hmm) at (12.9, 4.0) {\textbf{causal HMM filter}\\{\scriptsize 2 states: attend L / R}\\{\scriptsize switch prob.\ from hazard $p_n$}\\{\scriptsize $\pi_n(L) \propto e^{\ell_n}\big[(1{-}p_n)\pi_{n-1}(L) + p_n\pi_{n-1}(R)\big]$}\\{\scriptsize\itshape\color{cSrc} HMM / CRF for AAD (Heintz 2025; CRF 2026)}};
+\node[new, minimum width=34mm] (cue) at (12.9, 1.3) {soft talker cue\\{\scriptsize $q_n = \pi_n(L)\,e_L + \pi_n(R)\,e_R$}};
+\draw[arr] (cnd.east) -- ++(0.5,0) |- (ear.west);
+\draw[arr] (cnd.east) -- ++(0.5,0) |- node[lab, pos=0.75, below] {$p_n$} (hmm.west);
+\draw[arr] (ear) -- (hmm);
+\draw[arr] (hmm) -- (cue);
+
+% (B) generator
+\def\gx{20.6}
+\node[new, minimum width=58mm] (inp) at (\gx, 11.0) {input projection 1024$\to$384 \;+\; AdaLN$(t, r, q_n)$};
+\node[new, minimum width=58mm, minimum height=29mm] (blk) at (\gx, 8.3) {\textbf{8 causal DiCo blocks}\\[1pt]
+ {\scriptsize pointwise conv $\to$ causal depthwise conv (dil.\ 1..32)}\\
+ {\scriptsize $\to$ compact channel attention $\to$ pointwise conv}\\
+ {\scriptsize Rep branches in training, folded at test}\\{\scriptsize\itshape\color{cSrc} DiCo: ConvNets for diffusion (2025)}};
+\node[new, minimum width=58mm, minimum height=17mm] (att) at (\gx, 5.6) {\textbf{causal cached attention}, every 2nd block\\{\scriptsize last 4 s of frames (talker continuity)}\\{\scriptsize\itshape\color{cSrc} TF attention cache (2025), replaces S4D}};
+\node[new, minimum width=58mm, minimum height=15mm] (xh) at (\gx, 3.4) {\textbf{$x$-prediction} head 384$\to$1024\\{\scriptsize clean target latent $\hat z$}\\{\scriptsize\itshape\color{cSrc} Back to Basics / JiT}};
+\node[new, minimum width=58mm, minimum height=13mm] (one) at (\gx, 1.3) {one step: $\hat z$ \;(mean flow, $t{=}0 \to r{=}1$)\\{\scriptsize\itshape\color{cSrc} MeanFlow / AlphaFlow}};
+\draw[arr] (chart.east) -- node[lab, above=1pt] {$m$} (inp.west);
+\draw[arr] (inp) -- (blk); \draw[arr] (blk) -- (att); \draw[arr] (att) -- (xh); \draw[arr] (xh) -- (one);
+\draw[arr] (cue.east) -- node[lab, below=1pt] {$q_n$: FiLM, every block} ++(2.4,0) |- (blk.west);
+
+% ---------------- unchanged back end
+\node[same, minimum width=28mm] (rvq) at (28.4, 11.0) {RVQ (12)\\{\scriptsize\textbf{frozen}}};
+\node[same, minimum width=28mm] (dec) at (28.4, 7.9) {DAC decoder\\{\scriptsize\textbf{frozen}}};
+\node[io] (out) at (28.4, 5.0) {\textbf{attended}\\\textbf{talker}};
+\draw[arr] (one.east) -- ++(1.2,0) |- (rvq.west);
+\draw[arr] (rvq) -- (dec); \draw[arr] (dec) -- (out);
+
+% ---------------- training only
+\begin{scope}[on background layer]
+\node[draw=cEdge!70, rounded corners=6pt, fill=cTrain, minimum width=308mm, minimum height=48mm, anchor=north west] (T) at (0, -0.6) {};
+\end{scope}
+\node[ptitle] at ($(T.north west)+(0.25,-0.15)$) {training only (no cost at test)};
+\node[new, minimum width=58mm, minimum height=22mm, font=\scriptsize, align=left] (l1) at (3.7, -3.1)
+ {\textbf{state loss} (end-to-end, CRF-style)\\[2pt]cross-entropy of $\pi_n$ against the true\\attended side, back-propagated through\\the forward recursion};
+\node[new, minimum width=58mm, minimum height=22mm, font=\scriptsize, align=left] (l2) at (10.3, -3.1)
+ {\textbf{mean-flow loss} on $x$-prediction\\[2pt]anchor $r{=}t$ + interval consistency,\\stop-grad teacher at $s=\alpha r+(1-\alpha)t$,\\$\alpha: 1\to0.1$ (no JVP)};
+\node[new, minimum width=58mm, minimum height=22mm, font=\scriptsize, align=left] (l3) at (16.9, -3.1)
+ {\textbf{two-stage curriculum}\\[2pt]1) generator with the true side ($q_n = e_{\text{true}}$)\\2) switch to the HMM cue, generator\\at low lr (it learned one-hot cues first)};
+\node[new, minimum width=50mm, minimum height=22mm, font=\scriptsize, align=left] (l4) at (23.1, -3.1)
+ {\textbf{alignment}\\[2pt]block-4 features $\to$ MLP $\to$\\cosine to frozen WavLM\\of the clean target};
+\node[src] at (23.1, -4.55) {REPA / RAE};
+\node[same, minimum width=40mm, minimum height=22mm, font=\scriptsize, align=left] (l5) at (28.4, -3.1)
+ {\textbf{kept}\\[2pt]$-$SI-SDR + MR-STFT\\through RVQ + decoder\\EMA + BN recalibration\\EEG-cue dropout / noise};
+\end{tikzpicture}
+\end{document}

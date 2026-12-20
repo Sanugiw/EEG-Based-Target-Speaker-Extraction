@@ -1,0 +1,85 @@
+# EEG-MarkovFlow, velocity form (v = head output, y_hat = m + v): x-prediction did not converge (run eeg).
+paths:
+  base_config: src/eeg_diffusion/solospeech/config.yaml
+  conditioner_ckpt: checkpoints/eeg_diffusion/solospeech/proposed/best_sisdr.pt
+  checkpoints: checkpoints/eeg_diffusion/markovflow
+  results: results/eeg_diffusion/markovflow
+data:
+  ctx_s: 1.0
+  p_switch: 0.5
+  p_pair: 0.5
+  pair_min_diff_s: 0.5
+  gain_db: 6.0
+  talker_gain_db: 3.0
+  silent_db: -50.0
+model:
+  arch: markov
+  width: 384
+  expansion: 768
+  kernel: 3
+  dilations:
+  - 1
+  - 2
+  - 4
+  - 8
+  - 16
+  - 32
+  - 2
+  - 8
+  attn_after:
+  - 2
+  - 4
+  - 6
+  - 8
+  heads: 6
+  attn_window: 200
+  align_after: 4
+  align_dim: 768
+  film_init: 0.001
+  head_init: 0.001
+  t_floor: 0.05
+  switch_bias: -3.0
+  dropout: 0.1
+  cond_dropout: 0.1
+  cond_noise: 0.1
+  rep:
+    enabled: true
+    conv_branches: 3
+    lin_branches: 2
+    lin_expand: 2
+  param: v
+loss:
+  alpha_start: 1.0
+  alpha_end: 0.2
+  alpha_hold: 0.1
+  alpha_end_at: 0.7
+  w_interval: 0.5
+  w_endpoint: 2.0
+  w_sisdr: 0.5
+  w_mrstft: 0.5
+  fft_sizes:
+  - 256
+  - 512
+  - 1024
+  endpoint_only: false
+  waveform: true
+  w_state: 1.0
+  w_align: 0.5
+  align_layer: 6
+training:
+  epochs: 80
+  steps_per_epoch: 360
+  effective_batch: 32
+  batch_size: auto
+  learning_rate: 0.0001
+  weight_decay: 0.05
+  warmup_frac: 0.05
+  gradient_clip_norm: 1.0
+  ema_decay: 0.999
+  mixed_precision: bf16
+  seed: 42
+  early_stopping_patience: 6
+  val_every: 2
+  val_windows: 96
+  snapshot_every: 5
+  num_workers: 3

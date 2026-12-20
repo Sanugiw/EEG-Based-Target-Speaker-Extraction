@@ -22,6 +22,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 import yaml
 from torch.utils.data import DataLoader
 
@@ -35,7 +36,7 @@ from .model import DirectFlow
 
 HERE = Path(__file__).resolve().parent
 HIST = ["epoch", "step", "lr", "alpha", "loss", "l_interval", "l_endpoint", "l_sisdr", "l_mrstft", "grad_norm",
-        "pair_frac", "val_sisdr", "val_sisdri", "val_select", "val_sisdr_raw", "sec", "max_mem_gb", "batch", "accum"]
+        "l_state", "l_align", "pair_frac", "val_sisdr", "val_sisdri", "val_select", "val_sisdr_raw", "sec", "max_mem_gb", "batch", "accum"]
 
 
 def atomic_save(obj, path):
@@ -95,7 +96,12 @@ class Flow:
     def __init__(self, cfg, base, device):
         self.cfg, self.device = cfg, device
         self.fe = FrontEnd(cfg, base, device)
-        self.model = DirectFlow(cfg).to(device)
+        if cfg["model"].get("arch", "direct") == "markov":           # EEG-MarkovFlow middle block (../markovflow)
+            from ..markovflow.model import MarkovFlow
+            self.model = MarkovFlow(cfg).to(device)
+        else:
+            self.model = DirectFlow(cfg).to(device)
+        self.wavlm = None
         self.ema = copy.deepcopy(self.model).eval()
         for p in self.ema.parameters():
             p.requires_grad_(False)
@@ -124,6 +130,8 @@ class Flow:
             h, a, _ = self.model.smoother(c, p)
             zeros = m.new_zeros(m.shape[0])
             v01 = self.model(m, zeros, zeros + 1, h)                      # deployment endpoint: mixture + EEG only
+            if lc.get("w_align", 0) > 0 and hasattr(self.model, "aligned"):
+                feat = self.model.aligned()                                    # endpoint features (REPA)
             out["l_endpoint"] = masked_mse(v01, u, mask)
             loss = (1.0 if lc["endpoint_only"] else lc["w_endpoint"]) * out["l_endpoint"]
             if not lc["endpoint_only"]:
@@ -137,6 +145,15 @@ class Flow:
                     v_tg = u
                 out["l_interval"] = masked_mse(v_tr, v_tg, mask)
                 loss = loss + lc["w_interval"] * out["l_interval"]
+        if hasattr(self.model, "state_loss") and lc.get("w_state", 0) > 0:
+            out["l_state"] = self.model.state_loss(b["lab50"])
+            loss = loss + lc["w_state"] * out["l_state"]
+        if lc.get("w_align", 0) > 0 and hasattr(self.model, "aligned"):
+            tgt = self.target_repr(b["target"])                              # (B, T', 768), frozen WavLM
+            n = min(tgt.shape[1], feat.shape[1])
+            cos = F.cosine_similarity(feat[:, :n].float(), tgt[:, :n], dim=-1)
+            out["l_align"] = -(cos * mask[:, :n]).sum() / mask[:, :n].sum().clamp_min(1)
+            loss = loss + lc["w_align"] * out["l_align"]
         if lc["waveform"]:
             Y_hat = self.fe.chart.denorm(m + v01.float())                 # = zm + sigma * v01
             wav = self.fe.decode_grad(Y_hat, b["mix"].shape[-1])[:, -n_valid:]
@@ -148,6 +165,19 @@ class Flow:
         out["loss"] = loss
         out["a_mean"], out["a_min"], out["a_max"] = a.mean(), a.min(), a.max()
         return out
+
+    @torch.no_grad()
+    def target_repr(self, wav):
+        if self.wavlm is None:
+            from transformers import WavLMModel
+            self.wavlm = WavLMModel.from_pretrained("microsoft/wavlm-base-plus").to(self.device).eval()
+            for q in self.wavlm.parameters():
+                q.requires_grad_(False)
+        x = wav.float()
+        x = (x - x.mean(-1, keepdim=True)) / (x.std(-1, keepdim=True) + 1e-5)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            hs = self.wavlm(x, output_hidden_states=True).hidden_states[self.cfg["loss"].get("align_layer", 6)]
+        return hs.float()
 
     @torch.no_grad()
     def predict(self, b, model, T_valid, n_valid, eeg="real"):
@@ -175,8 +205,8 @@ class Trainer:
         self.device = args.device
         self.run_id = args.run_id
         self.dir = ROOT / cfg["paths"]["checkpoints"] / self.run_id
-        if self.dir.resolve().parent.name != "direct_eeg_flow":
-            raise RuntimeError(f"refusing to write outside checkpoints/eeg_diffusion/direct_eeg_flow: {self.dir}")
+        if self.dir.resolve().parent.name not in ("direct_eeg_flow", "markovflow"):
+            raise RuntimeError(f"refusing to write outside checkpoints/eeg_diffusion/{{direct_eeg_flow,markovflow}}: {self.dir}")
         self.dir.mkdir(parents=True, exist_ok=True)
         self.cache_meta = check_cache(base)
         self.data = load_data(base, ROOT / base["paths"]["cache"] / "eeg_feats.npy")
@@ -199,10 +229,7 @@ class Trainer:
 
     # ------------------------------------------------------------ setup
     def report(self):
-        tr ={k: sum(p.numel() for p in (torch.nn.ModuleList(v) if isinstance(v, list) else v).parameters())
-              for k, v in [("input+time+film_in", [self.model.inp, self.model.temb, self.model.hproj, self.model.film_in]),
-                           ("tcn", self.model.blocks), ("s4d", self.model.s4d),
-                           ("head", [self.model.ln_out, self.model.head])]}
+        tr = {k: sum(p.numel() for p in v.parameters()) for k, v in self.model.named_children()}
         return dict(trainable=sum(p.numel() for p in self.model.parameters()), trainable_groups=tr,
                     frozen_trainable_counts=self.fe.trainable_counts(),
                     frozen_total=dict(dac=sum(p.numel() for p in self.fe.dac.parameters()),
@@ -314,7 +341,7 @@ class Trainer:
 
     def train_epoch(self):
         self.model.train()
-        keys = ["loss", "l_interval", "l_endpoint", "l_sisdr", "l_mrstft"]
+        keys = ["loss", "l_interval", "l_endpoint", "l_sisdr", "l_mrstft", "l_state", "l_align"]
         acc, gn, pairs, a_rng = {k: [] for k in keys}, [], [], [1.0, 0.0]
         for _ in range(self.tr["steps_per_epoch"]):
             alpha = alpha_at(self.step, self.total, self.cfg["loss"])

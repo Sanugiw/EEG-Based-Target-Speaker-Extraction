@@ -1,0 +1,97 @@
+\documentclass[border=10pt]{standalone}
+\usepackage{amsmath,amssymb,xcolor,tikz}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds}
+\definecolor{cSame}{HTML}{E3E3E3}
+\definecolor{cNew}{HTML}{B7E4B0}
+\definecolor{cEdge}{HTML}{4A4A4A}
+\definecolor{cPanel}{HTML}{F7F7F7}
+\definecolor{cTrain}{HTML}{FFF4DC}
+\definecolor{cSrc}{HTML}{2F5D8A}
+\begin{document}
+\begin{tikzpicture}[>={Stealth[length=2.4mm]}, font=\small, line width=0.6pt,
+  box/.style={draw=cEdge, rounded corners=3pt, align=center, minimum height=12mm, minimum width=26mm, inner sep=3pt},
+  same/.style={box, fill=cSame},
+  new/.style={box, fill=cNew, draw=black, line width=0.9pt},
+  io/.style={align=center},
+  arr/.style={->, cEdge, line width=0.8pt},
+  lab/.style={font=\scriptsize, fill=white, inner sep=1.5pt},
+  src/.style={font=\scriptsize\itshape, text=cSrc, align=center},
+  panel/.style={draw=cEdge!70, rounded corners=6pt, fill=cPanel, dashed, line width=0.7pt},
+  ptitle/.style={font=\bfseries\small, anchor=north west}]
+
+% ---------------- title + legend
+\node[font=\bfseries\Large, anchor=west] at (0, 13.4) {EEG-CodeFlow: a one-step generator matched to the frozen DAC (proposal)};
+\node[anchor=west, text=cEdge] at (0, 12.75) {DAC 16 kHz kept frozen: 1024-d latent at 50 Hz, 12 codebooks $\times$ 1024 codes $\times$ 8-d $\cdot$ blue italics = source paper};
+\node[same, minimum width=9mm, minimum height=5mm] at (21.4, 13.4) {}; \node[anchor=west] at (22.0, 13.4) {kept from \texttt{rep}};
+\node[new, minimum width=9mm, minimum height=5mm] at (21.4, 12.75) {}; \node[anchor=west] at (22.0, 12.75) {new};
+
+% ---------------- audio path
+\def\ya{10.2}
+\node[io] (mix) at (0.9, \ya) {\textbf{mixture}\\$y = s_L + s_R$\\{\scriptsize 20 ms chunks}};
+\node[same] (enc) at (4.1, \ya) {DAC encoder\\{\scriptsize\textbf{frozen}}};
+\node[new, font=\scriptsize, minimum height=6mm, minimum width=20mm] (la) at (4.1, 11.5) {look-ahead 2 frames (was 8)};
+\node[same] (chart) at (7.9, \ya) {chart norm\\$m = (z_m-\mu)/\sigma$};
+
+% ---------------- EEG path
+\def\yb{6.2}
+\node[io] (eeg) at (0.9, \yb) {\textbf{EEG}\\62 ch, 128 Hz};
+\node[same] (node) at (4.1, \yb) {NODE\_V2\\{\scriptsize\textbf{frozen, untouched}}\\{\scriptsize ear evidence, hazard}};
+\node[same] (cnd) at (7.9, \yb) {resampler + MLP\\{\scriptsize\textbf{frozen}}\\{\scriptsize $c_n$, hazard $p_n$}};
+\node[same, minimum width=30mm] (mem) at (11.6, \yb) {adaptive memory\\{\scriptsize $h_n = h_{n-1} + a_n(c_n - h_{n-1})$}\\{\scriptsize $a_n = 0.1 + 0.75\,p_n$}};
+\draw[arr] (mix) -- (enc); \draw[cEdge, line width=0.8pt] (la) -- (enc); \draw[arr] (enc) -- (chart);
+\draw[arr] (eeg) -- (node); \draw[arr] (node) -- (cnd); \draw[arr] (cnd) -- (mem);
+
+% ---------------- generator panel
+\begin{scope}[on background layer]
+\node[panel, minimum width=70mm, minimum height=108mm, anchor=north west] (G) at (14.0, 11.9) {};
+\end{scope}
+\node[ptitle] at ($(G.north west)+(0.25,-0.15)$) {one-step generator (mean flow, $x$-prediction)};
+\def\gx{17.5}
+\node[same, minimum width=48mm] (inp) at (\gx, 10.2) {input projection\\{\scriptsize\textbf{RepLinear} 1024$\to$256}};
+\node[same, minimum width=56mm, minimum height=27mm] (tcn) at (\gx, 7.5) {\textbf{6 causal TCN blocks + S4D}\\[2pt]
+  {\scriptsize FiLM$(h)$ $\to$ \textbf{RepLinear} $\to$ \textbf{RepDWConv}}\\{\scriptsize $\to$ SiLU $\to$ \textbf{RepLinear}}\\
+  {\scriptsize + AdaLN$(t, r)$: interval start and length}};
+\node[src] at (\gx, 5.85) {MeanFlow / AlphaFlow (one step)};
+\node[new, minimum width=56mm, minimum height=15mm] (xh) at (\gx, 4.6) {\textbf{$x$-prediction} of the clean target\\{\scriptsize\itshape\color{cSrc} Back to Basics / JiT}};
+\node[new, minimum width=56mm, minimum height=19mm] (code) at (\gx, 2.4) {\textbf{code head}: 12 parallel 8-d outputs\\{\scriptsize cosine logits against each frozen codebook}\\{\scriptsize $\to$ 12 code indices (no residual search)}};
+\draw[arr] (chart.east) -- node[lab, above=1pt] {$m$} (inp.west);
+\draw[arr] (inp) -- (tcn); \draw[arr] (tcn) -- (xh); \draw[arr] (xh) -- (code);
+\draw[arr] (mem.east) -- node[lab, above=1pt] {$h$} (tcn.west |- mem.east);
+
+% ---------------- output
+\node[new, minimum width=28mm] (lookup) at (23.7, 10.2) {codebook lookup\\{\scriptsize 12 table reads + out-proj}\\{\scriptsize replaces 12-stage RVQ}};
+\node[same, minimum width=28mm] (dec) at (23.7, 7.5) {DAC decoder\\{\scriptsize\textbf{frozen}}};
+\node[new, font=\scriptsize, minimum height=6mm, minimum width=20mm] (lad) at (23.7, 6.1) {look-ahead 2 frames (was 10)};
+\node[io] (out) at (23.7, 4.3) {\textbf{attended}\\\textbf{talker}\\{\scriptsize 16 kHz}};
+\draw[arr] (code.east) -- ++(1.6,0) |- (lookup.west);
+\draw[arr] (lookup) -- (dec); \draw[cEdge, line width=0.8pt] (dec) -- (lad); \draw[arr] (lad) -- (out);
+
+% ---------------- training only
+\begin{scope}[on background layer]
+\node[draw=cEdge!70, rounded corners=6pt, fill=cTrain, minimum width=258mm, minimum height=62mm, anchor=north west] (T) at (0, 0.9) {};
+\end{scope}
+\node[ptitle] at ($(T.north west)+(0.25,-0.15)$) {training only (no cost at test)};
+
+\node[new, minimum width=52mm, minimum height=24mm, font=\scriptsize, align=left] (lmf) at (3.3, -1.9)
+ {\textbf{mean-flow loss} ($v$-loss on $x$-prediction)\\[2pt]
+  anchor $r{=}t$ + interval consistency with\\stop-grad teacher at $s=\alpha r+(1-\alpha)t$,\\$\alpha: 1\to 0.1$ (no JVP)};
+\node[src] at (3.3, -3.55) {AlphaFlow / MeanFlow};
+
+\node[new, minimum width=52mm, minimum height=24mm, font=\scriptsize, align=left] (ce) at (9.3, -1.9)
+ {\textbf{code loss} (matches the quantizer)\\[2pt]
+  cross-entropy to the clean target's\\12 code indices, coarse codebooks\\weighted higher; straight-through};
+\node[src] at (9.3, -3.55) {RAE: fit the decoder's input space};
+
+\node[new, minimum width=52mm, minimum height=24mm, font=\scriptsize, align=left] (la2) at (15.3, -1.9)
+ {\textbf{look-ahead matching}\\[2pt]
+  input latents from the encoder with\\2-frame look-ahead; waveform loss\\through the decoder with 2 frames};
+
+\node[new, minimum width=40mm, minimum height=24mm, font=\scriptsize, align=left] (repa) at (20.6, -1.9)
+ {\textbf{alignment}\\[2pt]
+  block-3 features $\to$ MLP $\to$\\cosine to frozen WavLM\\of the clean target};
+\node[src] at (20.6, -3.55) {REPA / RAE};
+
+\node[same, minimum width=240mm, font=\scriptsize, align=center] (keep) at (12.9, -4.7)
+ {kept: $-$SI-SDR + MR-STFT through the decoder $\cdot$ EMA 0.999 + BN recalibration $\cdot$ Rep branches folded at test $\cdot$ EEG-cue dropout / noise 0.1 $\cdot$ talker gain $\pm$3 dB $\cdot$ ceiling run with the true side};
+\end{tikzpicture}
+\end{document}

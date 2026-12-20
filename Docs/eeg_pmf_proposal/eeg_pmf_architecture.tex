@@ -1,0 +1,98 @@
+\documentclass[border=10pt]{standalone}
+\usepackage{amsmath,amssymb,xcolor,tikz}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds}
+\definecolor{cSame}{HTML}{E3E3E3}
+\definecolor{cNew}{HTML}{B7E4B0}
+\definecolor{cEdge}{HTML}{4A4A4A}
+\definecolor{cPanel}{HTML}{F7F7F7}
+\definecolor{cTrain}{HTML}{FFF4DC}
+\definecolor{cSrc}{HTML}{2F5D8A}
+\begin{document}
+\begin{tikzpicture}[>={Stealth[length=2.4mm]}, font=\small, line width=0.6pt,
+  box/.style={draw=cEdge, rounded corners=3pt, align=center, minimum height=12mm, minimum width=26mm, inner sep=3pt},
+  same/.style={box, fill=cSame},
+  new/.style={box, fill=cNew, draw=black, line width=0.9pt},
+  io/.style={align=center},
+  arr/.style={->, cEdge, line width=0.8pt},
+  lab/.style={font=\scriptsize, fill=white, inner sep=1.5pt},
+  src/.style={font=\scriptsize\itshape, text=cSrc, align=center},
+  panel/.style={draw=cEdge!70, rounded corners=6pt, fill=cPanel, dashed, line width=0.7pt},
+  ptitle/.style={font=\bfseries\small, anchor=north west}]
+
+% ---------------- title + legend
+\node[font=\bfseries\Large, anchor=west] at (0, 13.4) {EEG-pMF: latent-free one-step mean flow for EEG-guided extraction (proposal)};
+\node[anchor=west, text=cEdge] at (0, 12.75) {one network call per 8 ms frame $\cdot$ causal $\cdot$ algorithmic delay 32 ms (DAC version: 160 ms) $\cdot$ blue italics = source paper};
+\node[same, minimum width=9mm, minimum height=5mm] at (21.2, 13.4) {}; \node[anchor=west] at (21.8, 13.4) {kept from \texttt{rep}};
+\node[new, minimum width=9mm, minimum height=5mm] at (21.2, 12.75) {}; \node[anchor=west] at (21.8, 12.75) {new};
+
+% ---------------- audio path
+\def\ya{10.2}
+\node[io] (mix) at (0.9, \ya) {\textbf{mixture}\\$y = s_L + s_R$\\{\scriptsize 16 kHz stream}};
+\node[new] (stft) at (4.1, \ya) {causal STFT\\{\scriptsize 32 ms window, 8 ms hop}\\{\scriptsize complex $Y(t,f)$}};
+\node[src] at (4.1, 11.25) {no codec: ``pixel space''\\(JiT, pMF)};
+\node[new] (mr) at (7.9, \ya) {start point\\{\scriptsize $x_\tau = Y$, level ratio $\hat\tau$}};
+\node[src] at (7.9, 11.25) {AD-FlowTSE};
+
+% ---------------- EEG path
+\def\yb{6.2}
+\node[io] (eeg) at (0.9, \yb) {\textbf{EEG}\\62 ch, 128 Hz};
+\node[same] (node) at (4.1, \yb) {NODE\_V2\\{\scriptsize\textbf{frozen, untouched}}\\{\scriptsize ear evidence, hazard}};
+\node[same] (cnd) at (7.9, \yb) {resampler + MLP\\{\scriptsize\textbf{frozen}}\\{\scriptsize $c_n$, hazard $p_n$}};
+\node[same, minimum width=30mm] (mem) at (11.6, \yb) {adaptive memory\\{\scriptsize $h_n = h_{n-1} + a_n(c_n - h_{n-1})$}\\{\scriptsize $a_n = 0.1 + 0.75\,p_n$}};
+\draw[arr] (mix) -- (stft); \draw[arr] (stft) -- (mr);
+\draw[arr] (eeg) -- (node); \draw[arr] (node) -- (cnd); \draw[arr] (cnd) -- (mem);
+
+% ---------------- generator panel
+\begin{scope}[on background layer]
+\node[panel, minimum width=66mm, minimum height=100mm, anchor=north west] (G) at (14.0, 11.9) {};
+\end{scope}
+\node[ptitle] at ($(G.north west)+(0.25,-0.15)$) {one-step generator $u_\theta(x_\tau, \tau, 1, h)$};
+\def\gx{17.3}
+\node[new, minimum width=50mm] (bs) at (\gx, 10.2) {band split\\{\scriptsize 32 sub-bands $\to$ \textbf{RepLinear} $\to$ 32$\times$128}};
+\node[new, minimum width=56mm, minimum height=27mm] (core) at (\gx, 7.3) {\textbf{6 dual-path blocks}\\[2pt]
+  {\scriptsize across bands: small attention (within the frame)}\\
+  {\scriptsize across time: causal TCN (\textbf{RepDWConv}) + S4D}\\
+  {\scriptsize FiLM$(h)$ and AdaLN$(\tau, r)$ in every block}};
+\node[new, minimum width=50mm] (xh) at (\gx, 4.55) {\textbf{$x$-prediction} head\\{\scriptsize complex mask + residual $\to \hat X$}\\{\scriptsize\itshape\color{cSrc} Back to Basics / JiT}};
+\node[new, minimum width=50mm] (mf) at (\gx, 2.5) {mean velocity $u = (\hat X - x_\tau)/(1-\tau)$\\{\scriptsize one step: $\hat X = x_\tau + (1-\tau)\,u$}};
+\draw[arr] (mr.east) -- node[lab, above=1pt] {$x_\tau$} (bs.west);
+\draw[arr] (bs) -- (core); \draw[arr] (core) -- (xh); \draw[arr] (xh) -- (mf);
+\draw[arr] (mem.east) -- node[lab, above=1pt] {$h$} (core.west |- mem.east);
+\node[src] at (\gx, 1.55) {pixel MeanFlow / AlphaFlow (one step, no latent)};
+
+% ---------------- output
+\node[new, minimum width=24mm] (istft) at (23.6, 10.2) {causal iSTFT\\{\scriptsize overlap-add}};
+\node[io] (out) at (23.6, 7.3) {\textbf{attended}\\\textbf{talker}\\{\scriptsize 16 kHz}};
+\draw[arr] (mf.east) -- ++(1.2,0) |- (istft.west);
+\draw[arr] (istft) -- (out);
+\node[align=left, font=\scriptsize, text=cEdge, anchor=north] at (23.6, 5.9) {removed vs \texttt{rep}:\\DAC encoder\\RVQ (12) + decoder\\(14 ms compute,\\160 ms delay,\\$\approx$9.5 dB ceiling)};
+
+% ---------------- training only
+\begin{scope}[on background layer]
+\node[draw=cEdge!70, rounded corners=6pt, fill=cTrain, minimum width=252mm, minimum height=58mm, anchor=north west] (T) at (0, 0.9) {};
+\end{scope}
+\node[ptitle] at ($(T.north west)+(0.25,-0.15)$) {training only (no cost at test)};
+
+\node[new, minimum width=54mm, minimum height=24mm, font=\scriptsize, align=left] (lmf) at (3.4, -1.9)
+ {\textbf{mean-flow loss} ($v$-loss on $x$-prediction)\\[2pt]
+  flow anchor $r{=}t$ \;+\; interval consistency\\with stop-grad teacher at $s=\alpha r+(1-\alpha)t$,\\$\alpha: 1 \to 0.1$ (JVP-free)};
+\node[src] at (3.4, -3.55) {AlphaFlow / MeanFlow};
+
+\node[new, minimum width=54mm, minimum height=24mm, font=\scriptsize, align=left] (repa) at (9.7, -1.9)
+ {\textbf{representation alignment}\\[2pt]
+  block-3 features $\to$ small MLP $\to$\\cosine match to \textbf{frozen WavLM} features\\of the clean target (talker identity, phones)};
+\node[src] at (9.7, -3.55) {REPA / RAE};
+
+\node[new, minimum width=50mm, minimum height=24mm, font=\scriptsize, align=left] (wav) at (15.8, -1.9)
+ {\textbf{waveform losses} (cheap: iSTFT)\\[2pt]
+  $-$SI-SDR \;+\; MR-STFT\\no RVQ / decoder in the loop};
+
+\node[same, minimum width=44mm, minimum height=24mm, font=\scriptsize, align=left] (reg) at (21.6, -1.9)
+ {\textbf{kept from \texttt{rep}}\\[2pt]
+  Rep branches folded at test\\EMA 0.999 + BN recalibration\\EEG-cue dropout / noise 0.1\\talker gain $\pm$3 dB, wd 0.05};
+
+\node[same, minimum width=30mm, font=\scriptsize] (rf) at (3.4, -4.6) {test: one causal DWConv / Linear};
+\node[new, minimum width=96mm, font=\scriptsize, align=left] (ora) at (13.3, -4.6)
+ {ceiling run: $c_n=$ Emb(true side) $\;\cdot\;$ EEG run: NODE\_V2 cue $\;\cdot\;$ both on the same STFT generator};
+\end{tikzpicture}
+\end{document}

@@ -229,6 +229,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run_id", default="main")
     ap.add_argument("--ckpt", default="best_sisdr.pt")
+    ap.add_argument("--ckpt_root", default="checkpoints/eeg_diffusion/direct_eeg_flow")
     ap.add_argument("--weights", default="ema", help="ema | model")
     ap.add_argument("--split", default="val")
     ap.add_argument("--allow_test", action="store_true")
@@ -240,7 +241,7 @@ def main():
     a = ap.parse_args()
     if a.split == "test" and not a.allow_test:
         raise SystemExit("test is held out until final model selection: pass --allow_test")
-    ck_path = ROOT / "checkpoints/eeg_diffusion/direct_eeg_flow" / a.run_id / a.ckpt
+    ck_path = ROOT / a.ckpt_root / a.run_id / a.ckpt
     ck = torch.load(ck_path, map_location="cpu", weights_only=False)
     cfg = ck["cfg"]
     ns = argparse.Namespace(config=None, endpoint_only=False, no_waveform=False, memory=None)
