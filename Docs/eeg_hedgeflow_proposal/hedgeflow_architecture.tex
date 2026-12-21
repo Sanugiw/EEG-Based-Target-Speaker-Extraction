@@ -1,0 +1,86 @@
+\documentclass[border=10pt]{standalone}
+\usepackage{amsmath,amssymb,xcolor,tikz}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds}
+\definecolor{cSame}{HTML}{E3E3E3}
+\definecolor{cNew}{HTML}{B7E4B0}
+\definecolor{cEdge}{HTML}{4A4A4A}
+\definecolor{cPanel}{HTML}{F7F7F7}
+\definecolor{cTrain}{HTML}{FFF4DC}
+\definecolor{cSrc}{HTML}{2F5D8A}
+\begin{document}
+\begin{tikzpicture}[>={Stealth[length=2.4mm]}, font=\small, line width=0.6pt,
+  box/.style={draw=cEdge, rounded corners=3pt, align=center, minimum height=12mm, minimum width=26mm, inner sep=3pt},
+  same/.style={box, fill=cSame},
+  new/.style={box, fill=cNew, draw=black, line width=0.9pt},
+  io/.style={align=center},
+  arr/.style={->, cEdge, line width=0.8pt},
+  lab/.style={font=\scriptsize, fill=white, inner sep=1.5pt},
+  src/.style={font=\scriptsize\itshape, text=cSrc, align=center},
+  panel/.style={draw=cEdge!70, rounded corners=6pt, fill=cPanel, dashed, line width=0.7pt},
+  ptitle/.style={font=\bfseries\small, anchor=north west}]
+
+% ---------------- title + legend
+\node[font=\bfseries\Large, anchor=west] at (0, 14.2) {EEG-HedgeFlow: MarkovFlow ($v$-form) + confidence-gated output (proposal)};
+\node[anchor=west, text=cEdge] at (0, 13.55) {DAC encoder / RVQ / decoder, NODE\_V2 and the conditioner untouched $\cdot$ one network call per chunk $\cdot$ blue italics = source};
+\node[same, minimum width=9mm, minimum height=5mm] at (25.6, 14.2) {}; \node[anchor=west] at (26.2, 14.2) {as in trained MarkovFlow};
+\node[new, minimum width=9mm, minimum height=5mm] at (25.6, 13.55) {}; \node[anchor=west] at (26.2, 13.55) {new};
+
+\def\ya{11.0}
+\node[io] (mix) at (0.9, \ya) {\textbf{mixture}\\$y = s_L + s_R$};
+\node[same] (enc) at (4.0, \ya) {DAC encoder\\{\scriptsize\textbf{frozen}}};
+\node[same] (chart) at (7.5, \ya) {chart norm\\$m = (z_m-\mu)/\sigma$};
+\def\yb{5.4}
+\node[io] (eeg) at (0.9, \yb) {\textbf{EEG}\\62 ch};
+\node[same] (node) at (4.0, \yb) {NODE\_V2\\{\scriptsize\textbf{frozen, untouched}}};
+\node[same] (cnd) at (7.5, \yb) {resampler + MLP\\{\scriptsize\textbf{frozen}}\\{\scriptsize $c_n$, hazard $p_n$}};
+\draw[arr] (mix) -- (enc); \draw[arr] (enc) -- (chart);
+\draw[arr] (eeg) -- (node); \draw[arr] (node) -- (cnd);
+
+\begin{scope}[on background layer]
+\node[panel, minimum width=166mm, minimum height=130mm, anchor=north west] (M) at (9.9, 13.0) {};
+\end{scope}
+\node[ptitle] at ($(M.north west)+(0.25,-0.15)$) {middle block};
+
+\node[same, minimum width=34mm] (ear) at (12.9, 7.0) {ear evidence\\{\scriptsize $\ell_n$ = linear head on $c_n$}};
+\node[new, minimum width=40mm, minimum height=19mm] (hmm) at (12.9, 4.3) {\textbf{causal HMM filter}\\{\scriptsize + temperature $\tau$ on $\ell_n$}\\{\scriptsize calibrated so $\pi_n$ = real}\\{\scriptsize probability of being right}};
+\node[same, minimum width=34mm] (cue) at (12.9, 1.3) {soft talker cue $q_n$};
+\draw[arr] (cnd.east) -- ++(0.5,0) |- (ear.west);
+\draw[arr] (cnd.east) -- ++(0.5,0) |- node[lab, pos=0.75, below] {$p_n$} (hmm.west);
+\draw[arr] (ear) -- (hmm); \draw[arr] (hmm) -- (cue);
+
+\def\gx{20.6}
+\node[same, minimum width=58mm] (inp) at (\gx, 11.0) {input projection + AdaLN$(t, r, q_n)$};
+\node[same, minimum width=58mm, minimum height=17mm] (blk) at (\gx, 8.6) {\textbf{8 causal DiCo blocks}\\{\scriptsize + cached attention (4 s)}\\{\scriptsize Rep branches folded at test}};
+\node[same, minimum width=58mm, minimum height=13mm] (xh) at (\gx, 6.2) {\textbf{velocity} head (as trained)\\{\scriptsize $\hat z = z_m + \sigma v$}};
+\node[new, minimum width=58mm, minimum height=19mm] (gate) at (\gx, 3.4) {\textbf{confidence gate} (tiny causal MLP)\\{\scriptsize inputs: $|2\pi_n{-}1|$, hazard $p_n$, last 2 s of $\pi$}\\{\scriptsize output: $\beta_n \in [0,1]$, smoothed to 20 ms}\\{\scriptsize\itshape\color{cSrc} risk-aware / selective prediction}};
+\draw[arr] (chart.east) -- node[lab, above=1pt] {$m$} (inp.west);
+\draw[arr] (inp) -- (blk); \draw[arr] (blk) -- (xh);
+\draw[arr] (cue.east) -- node[lab, below=1pt] {$q_n$: FiLM} ++(2.4,0) |- (blk.west);
+\draw[arr] (hmm.east) -- node[lab, above=1pt] {$\pi_n$} (gate.west);
+
+\node[same, minimum width=28mm] (rvq) at (28.4, 11.0) {RVQ (12)\\{\scriptsize\textbf{frozen}}};
+\node[same, minimum width=28mm] (dec) at (28.4, 8.3) {DAC decoder\\{\scriptsize\textbf{frozen}}};
+\node[new, minimum width=30mm, minimum height=17mm] (blend) at (28.4, 4.9) {\textbf{hedged output}\\{\scriptsize $\hat s = \hat x + \beta\,(y - \hat x)$}\\{\scriptsize sure: $\beta\to0$ (extract)}\\{\scriptsize unsure: $\beta\to1$ (mixture)}};
+\node[io] (out) at (28.4, 2.2) {\textbf{attended}\\\textbf{talker}};
+\draw[arr] (xh.east) -- ++(1.2,0) |- (rvq.west);
+\draw[arr] (rvq) -- (dec); \draw[arr] (dec) -- node[lab, right] {$\hat x$} (blend);
+\draw[arr] (gate.east) -- node[lab, above] {$\beta_n$} (blend.west);
+\draw[arr] (blend) -- (out);
+\draw[arr, dashed] (mix.north) -- ++(0,1.6) -| node[lab, pos=0.25, above] {waveform $y$ (no extra network)} (31.6,4.9) -- (blend.east);
+
+\begin{scope}[on background layer]
+\node[draw=cEdge!70, rounded corners=6pt, fill=cTrain, minimum width=320mm, minimum height=48mm, anchor=north west] (T) at (0, -0.6) {};
+\end{scope}
+\node[ptitle] at ($(T.north west)+(0.25,-0.15)$) {training only (no cost at test)};
+\node[new, minimum width=62mm, minimum height=22mm, font=\scriptsize, align=left] at (3.9, -3.1)
+ {\textbf{cue-reliability augmentation}\\[2pt]flip the side of $c_n$ in 25--35\,\% of segments,\\so the training cue is as unreliable as\\on new stimuli (train $\approx$ val/test accuracy)};
+\node[new, minimum width=62mm, minimum height=22mm, font=\scriptsize, align=left] at (10.9, -3.1)
+ {\textbf{loss on the hedged output}\\[2pt]$-$SI-SDR + MR-STFT of $\hat s$ (after the gate),\\so the gate learns the hedge that\\maximises average SI-SDR};
+\node[new, minimum width=62mm, minimum height=22mm, font=\scriptsize, align=left] at (17.9, -3.1)
+ {\textbf{start from MarkovFlow \texttt{eeg\_v}}\\[2pt]epoch-26 weights; generator at low lr,\\gate + $\tau$ at normal lr;\\$\tau$ fitted on val to minimise NLL};
+\node[same, minimum width=58mm, minimum height=22mm, font=\scriptsize, align=left] at (24.6, -3.1)
+ {\textbf{kept}\\[2pt]state loss, mean-flow loss, WavLM alignment,\\dropout, cue noise, talker gain $\pm$3 dB,\\weight decay, EMA + BN recalibration,\\early stopping};
+\node[font=\scriptsize, align=left, anchor=north west, text=cEdge] at (28.6, -1.3)
+ {\textbf{test now (\texttt{eeg\_v}):}\\all $-1.64$ dB\\right talker (60\%) $+2.44$\\wrong talker $-7.92$\\mixture alone $+0.21$\\best per window of\\output / mixture $+1.59$};
+\end{tikzpicture}
+\end{document}
